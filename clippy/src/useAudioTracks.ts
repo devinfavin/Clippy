@@ -19,11 +19,14 @@ import { trackEffectiveGain } from "./types";
  *
  *   Multi-track: extract each track to its own cached file, build one
  *     <audio> → GainNode per track, mirror play/pause/seek from the video.
- *     Drift correction every 2 s catches any slip between elements.
+ *     Drift correction every 2 s catches any slip between elements. Until
+ *     the extracted tracks can play, the video's own audio (its first
+ *     track) stands in at that track's mix gain.
  *
  * Graceful degradation:
  *   • No tracks → video plays unmuted, hook is a no-op.
  *   • Extract failure → that track is silent; others still play.
+ *   • Every extract fails → the video's own first track keeps playing.
  */
 export function useAudioTracks(opts: {
   videoElement: HTMLVideoElement | null;
@@ -41,6 +44,10 @@ export function useAudioTracks(opts: {
   const audiosRef = useRef<Map<number, HTMLAudioElement>>(new Map());
   const gainsRef = useRef<Map<number, GainNode>>(new Map());
   const sourcesRef = useRef<Map<number, MediaElementAudioSourceNode>>(new Map());
+
+  // Multi-track path, before the extracted tracks are ready: index of the
+  // track the video's own audio stands in for (null once handed over).
+  const fallbackIdxRef = useRef<number | null>(null);
 
   const mixRef = useRef(mix);
   useEffect(() => { mixRef.current = mix; }, [mix]);
@@ -99,7 +106,22 @@ export function useAudioTracks(opts: {
     }
 
     // ── Multi-track: extract each track, play via separate <audio> elements ──
-    videoElement.muted = true;
+    // Until the extracted tracks can play, the video's own audio carries
+    // playback — the browser plays the first audio track, which in a
+    // typical OBS setup is the full mix — so a long source isn't silent for
+    // the whole extraction. It plays at that track's mix gain and hands over
+    // once the per-track elements are ready; if every extraction fails it
+    // simply stays on.
+    const fallbackIdx = tracks[0].index;
+    fallbackIdxRef.current = fallbackIdx;
+    setVideoAudio(videoElement, videoGainRef.current, trackEffectiveGain(mixRef.current, fallbackIdx));
+    let handedOver = false;
+    const handOver = () => {
+      if (cancelled || handedOver) return;
+      handedOver = true;
+      fallbackIdxRef.current = null;
+      videoElement.muted = true;
+    };
     const cleanups: Array<() => void> = [];
 
     // Single batched extract = one ffmpeg read pass over the source instead of
@@ -134,6 +156,16 @@ export function useAudioTracks(opts: {
 
           audio.currentTime = videoElement.currentTime;
           if (!videoElement.paused) audio.play().catch(() => {});
+        }
+        if (audios.size === 0) return; // nothing extracted — keep the fallback
+        if (videoElement.paused) {
+          handOver();
+        } else {
+          // Mid-playback: cut over when the tracks actually start sounding,
+          // not before (avoids a gap while they buffer). Capped at 1 s.
+          audios.forEach((a) => a.addEventListener("playing", handOver, { once: true }));
+          const t = window.setTimeout(handOver, 1000);
+          cleanups.push(() => window.clearTimeout(t));
         }
       })
       .catch((err) => {
@@ -194,11 +226,13 @@ export function useAudioTracks(opts: {
       audios.clear();
       sources.clear();
       gains.clear();
+      fallbackIdxRef.current = null;
       videoElement.muted = false;
     };
   }, [videoElement, srcPath, tracks]);
 
-  // Push mix changes into GainNodes (both paths share gainsRef).
+  // Push mix changes into GainNodes (both paths share gainsRef), and into
+  // the video's own audio while it stands in for the multi-track mix.
   useEffect(() => {
     gainsRef.current.forEach((g, idx) => {
       const v = trackEffectiveGain(mix, idx);
@@ -209,5 +243,19 @@ export function useAudioTracks(opts: {
         g.gain.value = v;
       }
     });
-  }, [mix]);
+    const fallbackIdx = fallbackIdxRef.current;
+    if (fallbackIdx !== null && videoElement) {
+      setVideoAudio(videoElement, videoGainRef.current, trackEffectiveGain(mix, fallbackIdx));
+    }
+  }, [mix, videoElement]);
+}
+
+/** Play the video element's native audio at `gain` (0 = silent). Once a
+ *  single-track load has captured the element into WebAudio, its sound only
+ *  reaches the speakers through that GainNode; otherwise the element plays
+ *  directly and boosts above unity are not representable, so it stays at
+ *  unity. */
+function setVideoAudio(video: HTMLVideoElement, captured: GainNode | null, gain: number) {
+  if (captured) captured.gain.value = gain;
+  video.muted = gain === 0;
 }
