@@ -41,7 +41,6 @@ describe("ReplayStatusPill", () => {
       state: "Active",
       window_title: "Valorant",
       buffered_secs: 222,
-      vram_mb: 0,
     });
     render(<ReplayStatusPill />);
     const btn = screen.getByRole("button");
@@ -59,7 +58,6 @@ describe("ReplayStatusPill", () => {
       state: "Active",
       window_title: long,
       buffered_secs: 0,
-      vram_mb: 0,
     });
     render(<ReplayStatusPill />);
     const btn = screen.getByRole("button");
@@ -75,7 +73,6 @@ describe("ReplayStatusPill", () => {
       state: "Active",
       window_title: "",
       buffered_secs: 5,
-      vram_mb: 0,
     });
     render(<ReplayStatusPill />);
     expect(screen.getByRole("button")).toHaveTextContent(/no game focused/i);

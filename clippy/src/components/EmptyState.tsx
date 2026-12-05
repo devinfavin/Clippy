@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { formatKeybind, loadKeybinds } from "../keybinds";
+import { LS, lsNum } from "../settings/replay-ls";
 import { useReplayStatus, isReplayRunning } from "../useReplayState";
 
 type SavedReplay = {
@@ -66,7 +68,7 @@ function Hero(props: { onOpenDialog: () => void; onOpenSettings: () => void }) {
           <span className="empty-hero-title-dim">Edit it in seconds.</span>
         </div>
         <p className="empty-hero-blurb">
-          Clippy keeps the last minute of focused gameplay in memory.
+          Clippy keeps the last {bufferLengthLabel()} of focused gameplay in memory.
           Press your save hotkey to flush, then trim and ship.
         </p>
         <div className="empty-hero-actions">
@@ -225,8 +227,8 @@ function BufferStatusCard() {
                                  "Watching for games";
   const sub =
     status.state === "Active"
-      ? `${formatBufferedSecs(status.buffered_secs)} buffered · ${(status.vram_mb).toFixed(0)} MB VRAM`
-      : "Press Alt+F10 in-game to save the last minute";
+      ? `${formatBufferedSecs(status.buffered_secs)} buffered`
+      : `Press ${formatKeybind(loadKeybinds().saveReplay)} in-game to save the last ${bufferLengthLabel()}`;
   return (
     <div className={`empty-recent-buffer is-${status.state.toLowerCase()}`}>
       <span className="empty-recent-buffer-dot" aria-hidden />
@@ -236,6 +238,15 @@ function BufferStatusCard() {
       </div>
     </div>
   );
+}
+
+/** "3 min" / "1.5 min" — the persisted buffer duration, formatted the same
+ *  way as the Settings status card's minutes readout. Read from localStorage
+ *  on each render so a Settings change shows up on the next status poll. */
+function bufferLengthLabel(): string {
+  const secs = lsNum(LS.duration, 180);
+  if (secs < 60) return `${secs}s`;
+  return `${(secs / 60).toFixed(1).replace(/\.0$/, "")} min`;
 }
 
 function formatBufferedSecs(s: number): string {

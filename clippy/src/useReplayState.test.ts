@@ -23,7 +23,6 @@ describe("isReplayRunning", () => {
         state: "Active",
         window_title: "Game",
         buffered_secs: 0,
-        vram_mb: 0,
       })
     ).toBe(true);
   });
@@ -58,14 +57,12 @@ describe("useReplayStatus", () => {
       state: "Active",
       window_title: "Valorant",
       buffered_secs: 42,
-      vram_mb: 0,
     };
     await waitFor(() => {
       expect(result.current).toEqual({
         state: "Active",
         window_title: "Valorant",
         buffered_secs: 42,
-        vram_mb: 0,
       });
     });
 
@@ -83,7 +80,6 @@ describe("useReplayStatus", () => {
         state: "Active",
         window_title: "X",
         buffered_secs: 1,
-        vram_mb: 0,
       } as ReplayStatus;
     });
 

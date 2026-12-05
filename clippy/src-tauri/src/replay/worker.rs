@@ -1046,7 +1046,6 @@ fn run_worker(
                 *s = ReplayStatus::Active {
                     window_title: title.clone(),
                     buffered_secs,
-                    vram_mb: 0, // tracking lands in a later phase
                 };
             }
         }

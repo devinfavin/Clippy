@@ -9,7 +9,6 @@ export type ReplayStatus =
       state: "Active";
       window_title: string;
       buffered_secs: number;
-      vram_mb: number;
     }
   | { state: "Saving" };
 

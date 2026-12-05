@@ -125,7 +125,6 @@ pub enum ReplayStatus {
     Active {
         window_title: String,
         buffered_secs: u32,
-        vram_mb: u32,
     },
     Saving,
 }
