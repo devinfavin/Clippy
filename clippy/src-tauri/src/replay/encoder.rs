@@ -630,7 +630,9 @@ pub mod windows_impl {
                         report.cbr_set = true;
                         report.cbr_source = Some("icodecapi");
                     }
-                    Err(e) => report.notes.push_str(&format!("icodecapi/rate-mode: {e}; ")),
+                    Err(e) => report
+                        .notes
+                        .push_str(&format!("icodecapi/rate-mode: {e}; ")),
                 }
             }
             if !report.bitrate_set {
