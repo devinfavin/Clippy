@@ -117,6 +117,10 @@ impl WorkerHandle {
         // diagnostics + reset status if `run_worker` unwinds.
         let status_panic = Arc::clone(&status);
         let app_panic = app.clone();
+        let app_init = app.clone();
+        // `target` moves into the worker thread; keep a description for the
+        // init-timeout diag line.
+        let target_diag = format!("{target:?}");
 
         let join_handle = thread::Builder::new()
             .name("clippy-replay-worker".into())
@@ -145,11 +149,35 @@ impl WorkerHandle {
             })
             .map_err(|e| format!("spawn worker: {e}"))?;
 
-        // Wait for the worker to report its init outcome.
-        let (enc_width, enc_height, fps, encoder_name) = init_rx
-            .recv()
-            .map_err(|_| "worker died during init".to_string())?
-            .map_err(|e| format!("worker init: {e}"))?;
+        // Wait for the worker to report its init outcome. Bounded: MFT
+        // activation can hang inside a driver (observed with stale NVIDIA
+        // installs), and an unbounded recv here would stall the coordinator
+        // thread — the caller must get an error, not a zombie. On timeout the
+        // worker thread is abandoned; if it ever finishes init, its send fails
+        // on the dropped receiver and it exits through the normal error path.
+        const INIT_TIMEOUT: Duration = Duration::from_secs(10);
+        let (enc_width, enc_height, fps, encoder_name) = match init_rx.recv_timeout(INIT_TIMEOUT) {
+            Ok(outcome) => outcome.map_err(|e| format!("worker init: {e}"))?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                crate::diag(
+                    &app_init,
+                    format!(
+                        "[replay] worker init TIMEOUT for {target_diag} after {}s — \
+                         capture/encoder activation hung (driver stall?); abandoning worker",
+                        INIT_TIMEOUT.as_secs()
+                    ),
+                );
+                return Err(format!(
+                    "worker init timed out after {}s — the capture or encoder \
+                     pipeline never came up (a GPU driver stall can cause this; \
+                     try restarting the replay buffer)",
+                    INIT_TIMEOUT.as_secs()
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("worker died during init".to_string());
+            }
+        };
 
         Ok(WorkerHandle {
             cmd_tx,

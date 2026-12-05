@@ -181,12 +181,24 @@ impl Coordinator {
         })
     }
 
+    /// Bounded like `perf_snapshot`, but with a budget sized for the real
+    /// work: the coordinator clones the ring buffer (potentially multi-GB)
+    /// before replying. A stuck-but-alive coordinator must fail the save
+    /// with an error instead of hanging the caller forever.
     pub fn snapshot(&self) -> Result<SaveSnapshot, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(CoordEvent::Snapshot(tx))
             .map_err(|_| "coordinator stopped".to_string())?;
-        rx.recv().map_err(|e| format!("snapshot reply: {e}"))?
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(
+                "snapshot timed out after 30s — the capture coordinator is not \
+                 responding (restart the replay buffer to recover)"
+                    .to_string(),
+            ),
+            Err(e) => Err(format!("snapshot reply: {e}")),
+        }
     }
 
     /// Synchronously collect perf rows for every running worker. Empty Vec
