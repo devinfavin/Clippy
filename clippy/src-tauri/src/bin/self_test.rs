@@ -695,16 +695,14 @@ fn check_process_loopback() -> Result<String, String> {
     unsafe { CoUninitialize() };
     match res {
         Ok(_handle) => Ok(format!("activated process loopback for pid {pid}")),
-        // Don't blame the Windows build — Process Loopback works in the
-        // running app (Tauri runtime sets up apartments the standalone
-        // test doesn't). Surface the raw error so a reader who needs to
-        // can map the HRESULT themselves.
+        // This step exercises the same code path as the in-app worker. (The
+        // 0x8000000E failure it used to report — once blamed on this
+        // harness — was the completion handler not being IAgileObject, and
+        // hit the app identically.) Older Windows fails here legitimately;
+        // the worker then falls back to system loopback.
         Err(e) => Err(format!(
-            "activation failed in standalone harness ({e}). \
-             This does NOT mean Process Loopback is unavailable on your Windows — \
-             the in-app worker uses a different COM thread setup. \
-             Confirm by enabling 'Try to capture only the focused game's audio' \
-             in Replay settings and saving a clip."
+            "activation failed ({e}). Pre-22H2 Windows can't do per-process \
+             capture; replay falls back to whole-device loopback."
         )),
     }
 }

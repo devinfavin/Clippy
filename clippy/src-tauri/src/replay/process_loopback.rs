@@ -73,6 +73,13 @@ use super::audio::AudioFormat;
 
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 const IID_IAICCH: GUID = GUID::from_u128(0x41d949ab_9862_444a_80f6_c261334da5eb);
+/// `IAgileObject` — a marker interface (no methods beyond IUnknown) that
+/// declares the object callable from any apartment. `ActivateAudioInterfaceAsync`
+/// requires an agile completion handler and rejects anything else with
+/// E_ILLEGAL_METHOD_CALL (0x8000000E) — which is what every in-app process
+/// loopback activation returned before this was answered. The handler is
+/// genuinely agile: all state is atomic or behind a Mutex.
+const IID_IAGILEOBJECT: GUID = GUID::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
 
 // ---------- Vtable + state ----------
 
@@ -114,7 +121,7 @@ unsafe extern "system" fn cb_query_interface(
         return HRESULT(0x80004003u32 as i32); // E_POINTER
     }
     let want = *riid;
-    if want == IID_IUNKNOWN || want == IID_IAICCH {
+    if want == IID_IUNKNOWN || want == IID_IAICCH || want == IID_IAGILEOBJECT {
         *ppv = this;
         cb_add_ref(this);
         HRESULT(0) // S_OK
