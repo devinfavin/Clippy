@@ -2,17 +2,6 @@ import { useEffect } from "react";
 import { resolveTrackColor } from "../types";
 import type { Region, TrackColorOverrides, TrackMix } from "../types";
 
-/** "#rrggbb" + alpha → "rgba(r, g, b, a)". Used for waveform fill colors so we
- *  can blend the per-track palette colors with translucency. */
-function hexWithAlpha(hex: string, alpha: number): string {
-  const m = hex.match(/^#([0-9a-f]{6})$/i);
-  if (!m) return hex;
-  const r = parseInt(m[1].slice(0, 2), 16);
-  const g = parseInt(m[1].slice(2, 4), 16);
-  const b = parseInt(m[1].slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-}
-
 /// Draw waveforms onto a canvas, redrawing on container resize.
 ///
 /// `mode: "tracks"` (default): per-track waveforms layered with additive
@@ -169,10 +158,14 @@ export function useWaveformDraw(args: {
       const activeCount = entries.filter(([i]) => !midMix[i]?.muted).length;
       const baseAlpha = activeCount <= 1 ? 0.9 : 0.65;
       ctx.globalCompositeOperation = "lighter";
+      // The palette is hsl() strings (and overrides may be any CSS color),
+      // so translucency goes through globalAlpha instead of rewriting the
+      // color string — format-agnostic.
+      ctx.globalAlpha = baseAlpha;
       for (const [idx, bins] of entries) {
         const N = bins.length;
         if (N === 0) continue;
-        ctx.fillStyle = hexWithAlpha(resolveTrackColor(idx, trackColors), baseAlpha);
+        ctx.fillStyle = resolveTrackColor(idx, trackColors);
         for (let x = 0; x < cssW; x += stride) {
           const m = xMixes[x][idx];
           if (m?.muted) continue;
@@ -190,6 +183,7 @@ export function useWaveformDraw(args: {
           ctx.fillRect(x, mid - h / 2, barW, h);
         }
       }
+      ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = "source-over";
     };
 
