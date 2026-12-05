@@ -32,9 +32,9 @@ type Props = {
  *      active region (no modal). Most clips don't need precision; this
  *      shortcut is the 80% case.
  *   2. Launcher for the full CropOverlay editor for the active region, where
- *      pixel-precise drag/resize lives. Free-form crop is intentionally only
- *      reachable through the editor, not surfaced here — preset-snap is the
- *      rail's model.
+ *      pixel-precise position/size within the locked aspect lives. Crop is
+ *      preset-snap only everywhere — the editor offers the same presets,
+ *      no free-form.
  */
 export function CropPanel(props: Props) {
   const { activeRegion, activeRegionIndex, sourceWidth, sourceHeight, hasSource,
@@ -125,13 +125,11 @@ export function CropPanel(props: Props) {
 }
 
 function presetKey(p: AspectLock): string {
-  if (p.kind === "free") return "free";
   if (p.kind === "source") return "source";
   return `ratio-${p.w}-${p.h}`;
 }
 
 function presetLabel(p: AspectLock): { label: string; sub: string } {
-  if (p.kind === "free") return { label: "Free", sub: "draw any" };
   if (p.kind === "source") return { label: "Source", sub: "no crop" };
   if (p.w === 16 && p.h === 9) return { label: p.label, sub: "Landscape" };
   if (p.w === 9 && p.h === 16) return { label: p.label, sub: "Vertical" };
@@ -152,13 +150,12 @@ function CropAspectButton(props: {
   const { label, sub } = presetLabel(preset);
   // Compare against current crop loosely — "active" means the current crop
   // dimensions match this preset's aspect within ±1px. Source preset = no
-  // crop. Free is never marked active (it requires user drawing).
+  // crop.
   const active = isPresetActive(preset, current, sourceWidth, sourceHeight);
 
   const handle = () => {
     if (disabled) return;
     if (preset.kind === "source") return onPick(undefined);
-    if (preset.kind === "free") return onPick(current);  // no-op; editor handles
     const ratio = preset.w / preset.h;
     const crop = fittedSourceCropFor(ratio, sourceWidth, sourceHeight);
     onPick(crop);
@@ -202,7 +199,6 @@ function isPresetActive(
   sourceHeight: number,
 ): boolean {
   if (preset.kind === "source") return !current;
-  if (preset.kind === "free") return false;
   if (!current) return false;
   if (sourceWidth <= 0 || sourceHeight <= 0) return false;
   const target = preset.w / preset.h;

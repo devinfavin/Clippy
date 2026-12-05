@@ -2,11 +2,25 @@ import { useEffect, useRef, useState } from "react";
 import { ASPECT_PRESETS, type AspectLock, type Crop } from "./types";
 import { fittedVideoRect } from "./cropGeom";
 
-/** Returns the numeric w/h ratio of an AspectLock, or null if free. */
+/** Returns the numeric w/h ratio of an AspectLock, or null when the source
+ *  dimensions aren't known yet (source lock before metadata). */
 function aspectRatio(lock: AspectLock, srcW: number, srcH: number): number | null {
-  if (lock.kind === "free") return null;
   if (lock.kind === "source") return srcW > 0 && srcH > 0 ? srcW / srcH : null;
   return lock.w / lock.h;
+}
+
+/** Preset whose ratio matches an existing crop within ±1% — same epsilon
+ *  the rail's CropPanel uses for its "active" chip. Falls back to source
+ *  for crops that predate preset-snap-only (legacy free-form crops). */
+function initialAspectFor(crop: Crop | undefined, srcW: number, srcH: number): AspectLock {
+  const source = ASPECT_PRESETS.find((p) => p.kind === "source")!;
+  if (!crop || srcW <= 0 || srcH <= 0) return source;
+  const actual = crop.w / Math.max(1, crop.h);
+  if (Math.abs(srcW / srcH - actual) < 0.01) return source;
+  for (const p of ASPECT_PRESETS) {
+    if (p.kind === "ratio" && Math.abs(p.w / p.h - actual) < 0.01) return p;
+  }
+  return source;
 }
 
 /** Tighten {x,y,w,h} to enforce a target aspect ratio while staying inside the
@@ -111,9 +125,14 @@ export function CropOverlay(props: {
   const cropRef = useRef(crop);
   useEffect(() => { cropRef.current = crop; }, [crop]);
 
-  // Aspect ratio lock. "free" by default; switching to a preset re-snaps the
-  // current crop to that ratio (centered) and constrains all subsequent drags.
-  const [aspect, setAspect] = useState<AspectLock>({ kind: "free" });
+  // Aspect ratio lock. Seeded from whichever preset the existing crop
+  // already matches (source when none does) WITHOUT snapping the stored
+  // crop — only user interaction (preset click / handle drag) snaps.
+  // Switching to a preset re-snaps the current crop to that ratio
+  // (centered) and constrains all subsequent drags.
+  const [aspect, setAspect] = useState<AspectLock>(() =>
+    initialAspectFor(props.initialCrop, srcW, srcH)
+  );
   const aspectRef = useRef(aspect);
   useEffect(() => { aspectRef.current = aspect; }, [aspect]);
   const applyAspect = (lock: AspectLock) => {
@@ -363,12 +382,7 @@ export function CropOverlay(props: {
               preset.kind === aspect.kind &&
               (preset.kind !== "ratio" ||
                 (aspect.kind === "ratio" && preset.w === aspect.w && preset.h === aspect.h));
-            const label =
-              preset.kind === "free"
-                ? "Free"
-                : preset.kind === "source"
-                ? "Source"
-                : preset.label;
+            const label = preset.kind === "source" ? "Source" : preset.label;
             return (
               <button
                 key={i}

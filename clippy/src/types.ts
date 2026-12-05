@@ -206,21 +206,14 @@ export function regionDisplayName(r: Region | null | undefined, indexZeroBased: 
 export const SPEED_PRESETS = [0.25, 0.5, 1, 2] as const;
 export type SpeedPreset = (typeof SPEED_PRESETS)[number];
 
-export function speedLabel(s: number | undefined): string {
-  const v = s ?? 1;
-  if (Number.isInteger(v)) return `${v}×`;
-  return `${v}×`;
-}
-
-// Aspect ratio presets for the crop overlay. "free" = no constraint;
-// "source" = match the source aspect; numeric = w/h ratio.
+// Aspect ratio presets for the crop overlay and the rail's Crop panel.
+// "source" = match the source aspect; numeric = w/h ratio. Preset-snap
+// only — there is no free-form variant.
 export type AspectLock =
-  | { kind: "free" }
   | { kind: "source" }
   | { kind: "ratio"; w: number; h: number; label: string };
 
 export const ASPECT_PRESETS: AspectLock[] = [
-  { kind: "free" },
   { kind: "ratio", w: 16, h: 9, label: "16:9" },
   { kind: "ratio", w: 9, h: 16, label: "9:16" },
   { kind: "ratio", w: 1, h: 1, label: "1:1" },
@@ -228,13 +221,10 @@ export const ASPECT_PRESETS: AspectLock[] = [
   { kind: "source" },
 ];
 
-/** Aspect presets surfaced in the rail's Crop panel — preset-snap only.
- *  Free is intentionally excluded (the design memo deferred free-form crop
- *  from the rail; precise drag still lives inside the CropOverlay editor,
- *  reachable via "Open crop editor…"). */
-export const RAIL_CROP_PRESETS: AspectLock[] = ASPECT_PRESETS.filter(
-  (p) => p.kind !== "free"
-);
+/** Crop is preset-snap only everywhere — rail chips AND the CropOverlay
+ *  editor share the same list. Free-form crop was removed 2026-09-05 per
+ *  user decision (previously the editor still offered a "Free" lock). */
+export const RAIL_CROP_PRESETS: AspectLock[] = ASPECT_PRESETS;
 
 /** Same crop dims (or both undefined). Used to gate stitched export. */
 export function cropsEqual(a: Crop | undefined, b: Crop | undefined): boolean {
