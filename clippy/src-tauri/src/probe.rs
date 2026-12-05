@@ -56,6 +56,7 @@ fn parse_rate(s: &str) -> f64 {
 }
 
 async fn probe_video_inner(app: &AppHandle, path: &str) -> Result<VideoInfo, String> {
+    let t0 = std::time::Instant::now();
     let output = app
         .shell()
         .sidecar("ffprobe")
@@ -184,7 +185,7 @@ async fn probe_video_inner(app: &AppHandle, path: &str) -> Result<VideoInfo, Str
     diag(
         app,
         format!(
-            "probe: {} → {}/{}, {}×{} @ {:.2}fps, {} audio track(s), {:.1}s",
+            "probe: {} → {}/{}, {}×{} @ {:.2}fps, {} audio track(s), {:.1}s ({}ms)",
             basename(path),
             video_codec,
             audio_codec.as_deref().unwrap_or("none"),
@@ -193,6 +194,7 @@ async fn probe_video_inner(app: &AppHandle, path: &str) -> Result<VideoInfo, Str
             fps,
             audio_tracks.len(),
             duration_secs,
+            t0.elapsed().as_millis(),
         ),
     );
     Ok(info)
@@ -482,5 +484,15 @@ pub async fn extract_waveform(
     }
     let _ = std::fs::write(&cache_path, &buf);
 
+    diag(
+        &app,
+        format!(
+            "[waveform] MISS · {} track={} ({}ms, {:.1}s of audio)",
+            basename(&path),
+            track_idx,
+            t0.elapsed().as_millis(),
+            samples_seen as f64 / 8000.0
+        ),
+    );
     Ok(bins)
 }
