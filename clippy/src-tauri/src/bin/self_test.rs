@@ -268,6 +268,25 @@ fn main() {
         ),
     );
 
+    // 10b. Scheduling priority (MMCSS + GPU). Optional — capture still runs
+    //      at normal priority when either call is refused.
+    let r = run(
+        "scheduling_priority",
+        false,
+        pretty,
+        check_scheduling_priority,
+    );
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 11. Save-path integration: synthesize a 5s H.264 fixture via the
     //     bundled ffmpeg, feed it through save::write_and_mux, then probe
     //     the result. Catches the v0.2.3-style class of bug where an
@@ -487,6 +506,24 @@ fn check_hw_encoders() -> Result<String, String> {
         info.hw_encoders.len(),
         info.hw_encoders.join(", ")
     ))
+}
+
+#[cfg(windows)]
+fn check_scheduling_priority() -> Result<String, String> {
+    use clippy_lib::replay::priority::{raise_gpu_priority, MmcssGuard};
+    // Same calls, same order as a replay worker: MMCSS on the thread, then
+    // process GPU priority once a D3D11 device exists.
+    let capture = MmcssGuard::enter("Capture")?;
+    let audio_thread = std::thread::spawn(|| MmcssGuard::enter("Audio").map(|_| ()));
+    let audio = audio_thread
+        .join()
+        .map_err(|_| "audio MMCSS thread panicked".to_string())?;
+    drop(capture);
+    audio?;
+    clippy_lib::replay::capture::windows_impl::create_d3d11_device()
+        .map_err(|e| format!("D3D11: {e}"))?;
+    raise_gpu_priority().0.clone()?;
+    Ok("MMCSS Capture + Audio entered; GPU scheduling priority HIGH".into())
 }
 
 #[cfg(windows)]

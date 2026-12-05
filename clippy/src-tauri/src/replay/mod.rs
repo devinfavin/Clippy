@@ -11,6 +11,8 @@ pub mod games;
 #[cfg(feature = "poc")]
 pub mod poc;
 #[cfg(windows)]
+pub mod priority;
+#[cfg(windows)]
 pub mod process_loopback;
 pub mod save;
 pub mod sysinfo;

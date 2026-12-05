@@ -378,10 +378,34 @@ fn run_worker(
         raw.try_into().unwrap_or(usize::MAX)
     };
 
+    // Scheduling priority (see replay::priority). MMCSS keeps the pacing
+    // loop's 2 ms wakeups on time when the game saturates the CPU; held for
+    // the life of this thread. Best-effort — log and carry on.
+    let _mmcss = match super::priority::MmcssGuard::enter("Capture") {
+        Ok(g) => Some(g),
+        Err(e) => {
+            crate::diag(
+                &app,
+                format!("[replay] worker {target:?}: {e} (normal priority)"),
+            );
+            None
+        }
+    };
+
     // Initialize the full GPU pipeline. If any step fails, send the error
     // back through init_tx and exit.
     let init = (|| -> Result<_, String> {
         let bundle = create_d3d11_device().map_err(|e| format!("D3D11: {e}"))?;
+        // GPU scheduling priority is process-wide; the first worker sets it.
+        if let (result, true) = super::priority::raise_gpu_priority() {
+            crate::diag(
+                &app,
+                match result {
+                    Ok(()) => "[replay] GPU scheduling priority raised to HIGH".to_string(),
+                    Err(e) => format!("[replay] {e} (GPU priority unchanged)"),
+                },
+            );
+        }
         let item = match target {
             CaptureTarget::Window(h) => capture_item_for_hwnd(HWND(h as *mut _))
                 .map_err(|e| format!("WGC item (window): {e}"))?,

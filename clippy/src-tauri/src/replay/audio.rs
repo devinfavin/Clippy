@@ -368,6 +368,18 @@ mod windows_impl {
             CaptureSource::Process(pid) => format!("process loopback pid {pid}"),
         };
 
+        // MMCSS "Audio" so the 5 ms poll keeps draining WASAPI on time while
+        // a game saturates the CPU (see replay::priority). Best-effort.
+        let _mmcss = match crate::replay::priority::MmcssGuard::enter("Audio") {
+            Ok(g) => Some(g),
+            Err(e) => {
+                if let Some(a) = &app {
+                    crate::diag(a, format!("[audio] {label}: {e} (normal priority)"));
+                }
+                None
+            }
+        };
+
         // COM init for this thread. We request MTA because the WASAPI
         // activation path used by process loopback (`ActivateAudioInterfaceAsync`)
         // returns E_ILLEGAL_METHOD_CALL synchronously when called from STA.
