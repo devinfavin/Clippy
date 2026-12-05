@@ -379,8 +379,13 @@ pub async fn extract_waveform(
     }
 
     // Stream raw mono 8kHz s16le PCM from ffmpeg's stdout for the target track.
+    // `set_raw_out` is essential: the shell plugin's default line mode splits
+    // stdout at every 0x0A/0x0D byte, which in binary PCM means ~128-byte
+    // chunks pushed one at a time through a capacity-1 channel — close to a
+    // million handoffs for a 2h track.
     let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
     let (mut rx, _child) = sidecar
+        .set_raw_out(true)
         .args([
             "-y",
             "-hide_banner",
