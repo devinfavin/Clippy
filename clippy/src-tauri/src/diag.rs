@@ -107,8 +107,8 @@ fn diag_snapshot(app: &AppHandle) -> String {
 
 /// Write the current diag ring to `<appdata>/diagnostics.log`. Called from
 /// the `RunEvent::Exit` hook so a graceful quit always preserves the most
-/// recent ~200 events for post-mortem inspection. Best-effort; logs to
-/// stderr on failure but never panics.
+/// recent `DIAG_CAP` (1000) events for post-mortem inspection. Best-effort;
+/// logs to stderr on failure but never panics.
 pub(crate) fn persist_diag_log(app: &AppHandle) {
     use std::time::{SystemTime, UNIX_EPOCH};
     let snapshot = diag_snapshot(app);

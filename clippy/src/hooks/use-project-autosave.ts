@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { logErr } from "../logErr";
 import type {
   ProjectState,
   Region,
@@ -23,7 +24,7 @@ export function useProjectAutosave(args: {
     const handle = window.setTimeout(() => {
       const state: ProjectState = { version: 1, regions, trackMix, trackColors, trackNames };
       invoke("save_project", { srcPath, state }).catch((err) =>
-        console.warn("[clippy] save_project failed:", err)
+        logErr("save_project", err)
       );
     }, 600);
     return () => window.clearTimeout(handle);

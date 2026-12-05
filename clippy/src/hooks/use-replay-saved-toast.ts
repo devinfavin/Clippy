@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { logErr } from "../logErr";
 import { getSaveBehavior } from "../settings/replay-ls";
 
 /// Replay-buffer saves: backend writes an MP4 and emits its path as a
@@ -23,9 +24,7 @@ export function useReplaySavedToast(
       const path = typeof payload === "string" ? payload : payload?.path;
       if (!path || typeof path !== "string") return;
       if (getSaveBehavior() === "auto-open") {
-        loadFile(path).catch((e) =>
-          console.error("[clippy] replay auto-open failed:", e)
-        );
+        loadFile(path).catch((e) => logErr("replay auto-open", e));
       } else {
         setReplaySavedToast(path);
       }
@@ -46,9 +45,7 @@ export function useReplaySavedToast(
     listen<string>("clippy://open-saved", (event) => {
       const path = event.payload;
       if (!path || typeof path !== "string") return;
-      loadFile(path).catch((e) =>
-        console.error("[clippy] overlay open-in-editor failed:", e)
-      );
+      loadFile(path).catch((e) => logErr("overlay open-in-editor", e));
     }).then((u) => (unlistenOverlayOpen = u));
     return () => {
       unlistenSaved?.();

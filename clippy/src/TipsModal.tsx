@@ -68,7 +68,7 @@ export function TipsModal(props: {
             </TipCard>
 
             <TipCard title="Audio mix">
-              Click a track's name to rename it; click the colored dot to recolor.
+              Double-click a track's name to rename it; click the colored dot to recolor.
               Inside a region you're editing that region's mix — outside, the
               source default.
             </TipCard>

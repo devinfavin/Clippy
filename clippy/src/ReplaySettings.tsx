@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { useReplayStatus, isReplayRunning } from "./useReplayState";
+import { logErr } from "./logErr";
 import { Accordion } from "./settings/accordion";
 import { AudioDeviceGroups } from "./settings/audio-device-groups";
 import { GamesTrackedList } from "./settings/games-tracked-list";
@@ -260,9 +261,11 @@ function ReplaySettingsImpl() {
     }
   }, []);
 
-  // Fetch games when the section opens (avoid eager fetch if user never opens it).
+  // Fetch games on mount too (not just on open) so the collapsed accordion's
+  // entry-count summary is truthful; re-fetch on open picks up games added
+  // out-of-band (rescans, in-game adds) while the section was closed.
   useEffect(() => {
-    if (gamesOpen) refreshGames();
+    refreshGames();
   }, [gamesOpen, refreshGames]);
 
   // Persistence.
@@ -435,7 +438,7 @@ function ReplaySettingsImpl() {
     const t = window.setTimeout(() => {
       const merged = { ...audioNames, ...inputNames };
       invoke("replay_set_audio_names", { names: merged }).catch((e) =>
-        console.warn("[clippy] replay_set_audio_names failed:", e)
+        logErr("replay_set_audio_names", e)
       );
     }, 300);
     return () => window.clearTimeout(t);

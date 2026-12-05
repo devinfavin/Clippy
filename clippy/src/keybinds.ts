@@ -108,7 +108,7 @@ export const ACTION_DESCRIPTIONS: Record<ActionId, string> = {
   export:       "Open the export dialog with the current regions.",
   loopRegion:   "Toggle loop playback for the region under the playhead.",
   cropRegion:   "Open the crop overlay for the region under the playhead.",
-  saveFrame:    "Save the current frame as a PNG to your save folder.",
+  saveFrame:    "Copy the current frame to the clipboard; press again within 5 s for a PNG save dialog.",
   saveReplay:   "Flush the replay buffer to MP4. Fires while Clippy is unfocused.",
   jumpRegion1:  "Jump the playhead to region 1.",
   jumpRegion2:  "Jump the playhead to region 2.",

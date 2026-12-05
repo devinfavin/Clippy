@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { logErr } from "./logErr";
 import type { AudioTrack, TrackMix } from "./types";
 import { trackEffectiveGain } from "./types";
 
@@ -114,7 +115,7 @@ export function useAudioTracks(opts: {
         if (cancelled) return;
         for (const r of results) {
           if (!r.url) {
-            console.warn(`[clippy] extract_tracks_batch track ${r.track_index} failed:`, r.error);
+            logErr(`extract_tracks_batch track ${r.track_index}`, r.error);
             continue;
           }
           const audio = new Audio();
@@ -136,7 +137,7 @@ export function useAudioTracks(opts: {
         }
       })
       .catch((err) => {
-        console.warn(`[clippy] extract_tracks_batch failed:`, err);
+        logErr("extract_tracks_batch", err);
       });
 
     const syncTime = () => {

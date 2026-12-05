@@ -505,8 +505,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             // Persist the in-memory diag log on graceful exit so a problem
-            // report after the fact still has the most-recent ~200 events.
-            // Hard crashes that bypass RunEvent::Exit will lose this round.
+            // report after the fact still has the most-recent 1000 events
+            // (DIAG_CAP). Hard crashes that bypass RunEvent::Exit lose this.
             if let tauri::RunEvent::Exit = event {
                 diag::persist_diag_log(app);
             }
