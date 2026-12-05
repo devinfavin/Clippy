@@ -796,6 +796,10 @@ fn run_worker(
     let mut c_submitted: u32 = 0;
     let mut c_duplicated: u32 = 0;
     let mut c_packets: u32 = 0;
+    // NeedInput events this window. Capture only runs when the encoder asks
+    // for input, so zero captures with zero requests means a stalled MFT,
+    // not a WGC problem.
+    let mut c_need_input: u32 = 0;
     let mut c_bytes: u64 = 0;
     // Liveness watchdogs. WGC silently fails for some games when they switch
     // to fullscreen-exclusive or get minimized in ways the `Closed` event
@@ -893,11 +897,16 @@ fn run_worker(
                 consecutive_zero_pkts_windows = 0;
             }
             if consecutive_zero_cap_windows >= DEAD_CAPTURE_BAIL_AFTER_WINDOWS {
+                let secs = DEAD_CAPTURE_BAIL_AFTER_WINDOWS * (ROLLUP_INTERVAL.as_secs() as u32);
+                let why = if c_need_input == 0 {
+                    "the encoder stopped requesting input (MFT stalled — `clippy-self-test` encode_pipeline reproduces this); capture was never asked for frames"
+                } else {
+                    "WGC capture produced zero new frames (likely fullscreen-exclusive switch or window state change WGC.Closed didn't fire for)"
+                };
                 crate::diag(
                     &app,
                     format!(
-                        "[replay] worker {target:?} bailing — WGC capture produced zero new frames for {}s (likely fullscreen-exclusive switch or window state change WGC.Closed didn't fire for). Coordinator will respawn on next focus event.",
-                        DEAD_CAPTURE_BAIL_AFTER_WINDOWS * (ROLLUP_INTERVAL.as_secs() as u32)
+                        "[replay] worker {target:?} bailing — {why} for {secs}s. Coordinator will respawn on next focus event."
                     ),
                 );
                 break 'main;
@@ -919,6 +928,7 @@ fn run_worker(
             c_duplicated = 0;
             c_packets = 0;
             c_bytes = 0;
+            c_need_input = 0;
         }
 
         // 1. Drain control commands first so Stop/Save/Pause/Resume are responsive.
@@ -969,6 +979,7 @@ fn run_worker(
             let etype = unsafe { event.GetType() }.unwrap_or(0);
             if etype == METransformNeedInput.0 as u32 {
                 have_pending_input = true;
+                c_need_input = c_need_input.saturating_add(1);
             } else if etype == METransformHaveOutput.0 as u32 {
                 match process_output_async(&encoder) {
                     Ok(Some((data, pts, is_keyframe))) => {
