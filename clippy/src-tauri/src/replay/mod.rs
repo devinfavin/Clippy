@@ -412,8 +412,20 @@ pub async fn save_active(app: &tauri::AppHandle) -> Result<ReplaySaveResult, Str
     // Snapshot first so save-started can include window title + duration.
     // Snapshot is fast (clones Arc-shared packet buffers — ~tens of ms),
     // well below human perception of "instant feedback on hotkey".
+    let snap_t0 = std::time::Instant::now();
     let snap = match take_snapshot(&state) {
-        Ok(s) => s,
+        Ok(s) => {
+            crate::diag(
+                app,
+                format!(
+                    "[save id={id}] snapshot {}ms · {} video packets · {} audio track(s)",
+                    snap_t0.elapsed().as_millis(),
+                    s.packets.len(),
+                    s.audio_tracks.len()
+                ),
+            );
+            s
+        }
         Err(e) => {
             let _ = app.emit(
                 "replay://save-started",
@@ -633,9 +645,9 @@ pub(super) async fn finish_save(
     // (snapshot copy / disk write / ffmpeg mux / post-probe) without guessing.
     // `eff_fps` is the framerate the mux ran at — equals the configured fps
     // when the encoder kept up, lower when it back-pressured. Surfacing it
-    // here makes encoder shortfall visible at a glance: a long capture
-    // session showing eff_fps consistently below target (e.g. 56.5 vs 60)
-    // means the encoder is the bottleneck, not WGC or pacing.
+    // here makes encoder shortfall visible at a glance: pacing runs on
+    // absolute wall-clock slots, so eff_fps consistently below target means
+    // the encoder skipped slots, not WGC or the pacing loop.
     crate::diag(
         app,
         format!(

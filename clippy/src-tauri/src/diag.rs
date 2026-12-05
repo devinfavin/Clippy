@@ -157,11 +157,17 @@ pub(crate) fn persist_diag_log(app: &AppHandle) {
 /// this is effectively non-blocking in any context.
 pub fn diag(app: &AppHandle, msg: impl std::fmt::Display) {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let entry = format!("[{}] {}", fmt_utc(secs), msg);
+        .unwrap_or_default();
+    // Millisecond resolution so the gaps between steps of one operation
+    // (file open, save) can be read straight off consecutive entries.
+    let entry = format!(
+        "[{}.{:03}] {}",
+        fmt_utc(now.as_secs()),
+        now.subsec_millis(),
+        msg
+    );
     let arc = Arc::clone(&app.state::<DiagLog>().0);
     let mut buf = match arc.lock() {
         Ok(b) => b,

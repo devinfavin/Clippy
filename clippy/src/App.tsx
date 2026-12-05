@@ -25,7 +25,7 @@ import {
   type VideoInfo,
 } from "./types";
 import { fmtTime } from "./formatters";
-import { logErr } from "./logErr";
+import { logDiag, logErr } from "./logErr";
 import {
   DEFAULT_KEYBINDS,
   formatKeybind,
@@ -182,6 +182,9 @@ function Editor() {
   const [waveforms, setWaveforms] = useState<Map<number, Float32Array>>(new Map());
   const waveformIdRef = useRef(0);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Time-to-first-frame for the diag log: stamped when loadFile starts,
+  // consumed by the video's first `loadeddata` for that source.
+  const openStartRef = useRef<{ t0: number; name: string } | null>(null);
 
   // Keyframe timestamps (seconds) for the source video. Drawn as faint ticks
   // on the timeline so the user can see where stream-copy cuts will snap to.
@@ -243,6 +246,10 @@ function Editor() {
 
   // ---- file open + proxy pipeline ----
   const loadFile = useCallback(async (selected: string) => {
+    openStartRef.current = {
+      t0: performance.now(),
+      name: selected.split(/[\\/]/).pop() ?? selected,
+    };
     try {
       // Invalidate any in-flight waveform extraction.
       waveformIdRef.current += 1;
@@ -1693,6 +1700,12 @@ function Editor() {
                   try { e.currentTarget.currentTime = r.inSecs; } catch {}
                 }
               }
+            }}
+            onLoadedData={() => {
+              const open = openStartRef.current;
+              if (!open) return;
+              openStartRef.current = null;
+              logDiag(`[open] first frame ${Math.round(performance.now() - open.t0)}ms · ${open.name}`);
             }}
             onEnded={() => setIsPlaying(false)}
             onClick={playPause}

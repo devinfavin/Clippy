@@ -20,3 +20,12 @@ export function logErr(scope: string, err: unknown): void {
     // Bridge failed — nothing to do; we already logged to console above.
   });
 }
+
+/**
+ * Informational counterpart to `logErr`: a renderer-side measurement or
+ * milestone (e.g. time-to-first-frame) recorded in the backend diag log.
+ * Same best-effort bridge, no console noise.
+ */
+export function logDiag(msg: string): void {
+  invoke("frontend_diag", { msg }).catch(() => {});
+}

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { logErr } from "./logErr";
+import { logDiag, logErr } from "./logErr";
 import type { AudioTrack, TrackMix } from "./types";
 import { trackEffectiveGain } from "./types";
 
@@ -115,12 +115,16 @@ export function useAudioTracks(opts: {
     const fallbackIdx = tracks[0].index;
     fallbackIdxRef.current = fallbackIdx;
     setVideoAudio(videoElement, videoGainRef.current, trackEffectiveGain(mixRef.current, fallbackIdx));
+    const extractT0 = performance.now();
     let handedOver = false;
     const handOver = () => {
       if (cancelled || handedOver) return;
       handedOver = true;
       fallbackIdxRef.current = null;
       videoElement.muted = true;
+      logDiag(
+        `[open] per-track audio live ${Math.round(performance.now() - extractT0)}ms · ${audios.size}/${tracks.length} tracks`,
+      );
     };
     const cleanups: Array<() => void> = [];
 
