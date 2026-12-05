@@ -77,7 +77,8 @@ export function TipsModal(props: {
               <kbd className="tip-kbd">{formatKeybind(k.export)}</kbd> opens the export dialog (MP4 / MP3 / GIF).
               MP4 defaults to a single stereo track for universal playback;
               toggle <b>Preserve multi-track audio</b> to keep every track
-              separate for NLE editing.
+              separate for NLE editing. Any volume or mute change (per-region
+              or global) always exports as one mixed track.
             </TipCard>
 
             <TipCard title="Save a frame">

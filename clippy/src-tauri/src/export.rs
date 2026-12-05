@@ -131,7 +131,10 @@ struct AudioMux {
 
 /// Plan the audio side of an export.
 ///
-/// Two modes governed by `preserve_multi_track`:
+/// The governing rule: a **non-default mix always folds to one stereo
+/// stream**. Any non-unity volume or muted track routes through the downmix
+/// path regardless of the `preserve_multi_track` toggle — preserve only
+/// governs default-mix exports.
 ///
 /// - **Downmix (default).** All active source tracks are folded with `amix`
 ///   into a single AAC stream, then forced to stereo 48 kHz at mux. This is
@@ -139,13 +142,12 @@ struct AudioMux {
 ///   When the source already has just one track at unity, the fast path
 ///   returns a direct `0:a:0?` map with no graph.
 ///
-/// - **Preserve.** Each surviving (non-muted) source track lands as its own
-///   AAC output stream so downstream NLEs can re-mix. When the mix is
-///   identity (no volume changes, no muted tracks, no post-mix filters), this
-///   collapses to a pure `-map 0:a -c:a copy` stream-copy of every source
-///   audio stream — zero re-encode, full fidelity, source channel layout
-///   preserved. Any non-unity volume or speed change re-encodes per stream
-///   with the per-track gain (and atempo) applied in the graph.
+/// - **Preserve (default mix only).** Every source track lands as its own
+///   output stream so downstream NLEs can re-mix. With no post-mix filters
+///   this collapses to a pure `-map 0:a? -c:a copy` stream-copy of every
+///   source audio stream — zero re-encode, full fidelity, source channel
+///   layout preserved. A speed change re-encodes per stream with atempo
+///   applied in the graph; tracks still stay separate.
 ///
 /// `post_mix_filters` is a comma-joined filter chain (e.g. `"atempo=2.0"`)
 /// produced by [`build_audio_post_mix_filters`]; pass `""` when there's
@@ -174,11 +176,13 @@ fn build_audio_filter_complex(
             .collect()
     };
 
-    if preserve_multi_track {
+    // Preserve only governs default-mix exports; a non-default mix falls
+    // through to the downmix fold below no matter what the toggle says.
+    if preserve_multi_track && is_default_mix {
         // True passthrough: every source track stream-copies, no filter graph.
         // `0:a?` maps every audio stream from input 0 (the `?` makes it
         // tolerant of source files with no audio).
-        if is_default_mix && post_mix_filters.is_empty() {
+        if post_mix_filters.is_empty() {
             return AudioMux {
                 filter_complex: None,
                 maps: vec!["0:a?".into()],
@@ -186,46 +190,26 @@ fn build_audio_filter_complex(
                 downmix_to_stereo: false,
             };
         }
-        // Everything muted in preserve mode: still need ONE stream so the
-        // muxer is happy. Stereo silence is the smallest legal output.
-        if active.is_empty() {
-            let post_chain = if post_mix_filters.is_empty() {
-                String::new()
-            } else {
-                format!(",{}", post_mix_filters)
-            };
-            let graph = format!(
-                "anullsrc=channel_layout=stereo:sample_rate=48000{}[a0]",
-                post_chain
-            );
+        // Per-track post filters: every track (all at unity — the mix is
+        // default) runs the chain (atempo speed) into its own labeled output.
+        // No amix — tracks stay separate streams.
+        if total_tracks > 0 {
+            let mut parts: Vec<String> = Vec::with_capacity(total_tracks);
+            let mut maps: Vec<String> = Vec::with_capacity(total_tracks);
+            for idx in 0..total_tracks {
+                let label = format!("a{}", idx);
+                parts.push(format!("[0:a:{}]{}[{}]", idx, post_mix_filters, label));
+                maps.push(format!("[{}]", label));
+            }
             return AudioMux {
-                filter_complex: Some(graph),
-                maps: vec!["[a0]".into()],
+                filter_complex: Some(parts.join(";")),
+                maps,
                 needs_encode: true,
                 downmix_to_stereo: false,
             };
         }
-        // Per-track graph: each surviving track gets its own volume + post
-        // filter chain and its own labeled output. No amix — tracks stay
-        // separate streams.
-        let mut parts: Vec<String> = Vec::with_capacity(active.len());
-        let mut maps: Vec<String> = Vec::with_capacity(active.len());
-        for (out_idx, (idx, vol)) in active.iter().enumerate() {
-            let label = format!("a{}", out_idx);
-            let mut chain = format!("volume={:.4}", vol);
-            if !post_mix_filters.is_empty() {
-                chain.push(',');
-                chain.push_str(post_mix_filters);
-            }
-            parts.push(format!("[0:a:{}]{}[{}]", idx, chain, label));
-            maps.push(format!("[{}]", label));
-        }
-        return AudioMux {
-            filter_complex: Some(parts.join(";")),
-            maps,
-            needs_encode: true,
-            downmix_to_stereo: false,
-        };
+        // Zero-track source with post filters: fall through — the downmix
+        // path synthesizes the silence stream the muxer needs.
     }
 
     // === Downmix path (default). Fold everything to one stereo AAC stream. ===
@@ -864,8 +848,19 @@ pub async fn export_concat(
     let preserve_multi_track = preserve_multi_track.unwrap_or(false);
     let mix = track_mix.unwrap_or_default();
     let total_tracks = total_audio_tracks.unwrap_or(1) as usize;
-    let mix_active = !(mix.is_empty()
-        || mix.len() == total_tracks && mix.iter().all(|t| (t.volume - 1.0).abs() < 1e-6));
+    // Same default-mix gate build_audio_filter_complex applies.
+    let mix_is_default = |m: &[TrackGain]| -> bool {
+        m.is_empty() || m.len() == total_tracks && m.iter().all(|t| (t.volume - 1.0).abs() < 1e-6)
+    };
+    // Any region whose EFFECTIVE mix (its override, else the export-wide mix)
+    // is non-default forces the audio re-encode path in its cut...
+    let mix_active = regions
+        .iter()
+        .any(|r| !mix_is_default(r.mix.as_deref().unwrap_or(&mix)));
+    // ...and collapses the WHOLE stitched export to one audio stream: mixed
+    // cuts fold to a single stream by rule, so every cut must fold with them
+    // or stage 2 would concat intermediates with mismatched stream counts.
+    let preserve_multi_track = preserve_multi_track && !mix_active;
     // Sum of post-speed durations — what the final output will actually be.
     let total_duration: f64 = regions.iter().map(|r| r.effective_duration()).sum();
     if total_duration < 0.05 {
@@ -953,8 +948,9 @@ pub async fn export_concat(
 
     // Stage 2 always stream-copies. The intermediates produced by stage 1
     // already carry the right audio shape (single downmixed stream for the
-    // default export, N preserved streams when `preserve_multi_track` is on),
-    // so we just map everything through. Using `0:a?` (all audio streams,
+    // default export or any non-default mix, N preserved streams when
+    // `preserve_multi_track` is on with a default mix), so we just map
+    // everything through. Using `0:a?` (all audio streams,
     // optional) instead of `0:a:0?` is what makes preserve work end-to-end —
     // the old hardcoded first-stream map was the silent track-loss bug.
     let mut concat_args: Vec<String> = vec![
@@ -1678,7 +1674,7 @@ mod tests {
         assert!(mux.downmix_to_stereo);
     }
 
-    // ----- Preserve mode (preserve_multi_track = true) -----
+    // ----- Preserve mode (preserve_multi_track = true; default mix only) -----
 
     #[test]
     fn fc_preserve_default_mix_pure_streamcopy() {
@@ -1696,54 +1692,49 @@ mod tests {
     }
 
     #[test]
-    fn fc_preserve_mix_changes_emit_per_track_streams() {
-        // Non-identity mix: each surviving track emits its own labeled output.
+    fn fc_preserve_with_mix_collapses_to_downmix() {
+        // The governing rule: a non-default mix always folds to ONE stereo
+        // stream — the preserve toggle is ignored. Track 2 muted, track 1
+        // attenuated → both survivors feed one amix, mapped as [aout].
         let mix = vec![gain(0, 1.0), gain(1, 0.5), gain(2, 0.0)];
         let mux = build_audio_filter_complex(&mix, 3, "", true);
         let fc = mux.filter_complex.expect("non-identity mix needs a graph");
-        // Track 2 muted → 2 surviving streams; no amix (preserve never folds).
-        assert!(
-            !fc.contains("amix"),
-            "preserve must NOT fold via amix: {fc}"
-        );
+        assert!(fc.contains("amix=inputs=2"), "graph: {fc}");
         assert!(fc.contains("[0:a:0]volume=1.0000[a0]"), "graph: {fc}");
         assert!(fc.contains("[0:a:1]volume=0.5000[a1]"), "graph: {fc}");
+        assert_eq!(mux.maps, vec!["[aout]"], "must fold to a single stream");
+        assert!(mux.needs_encode);
+        assert!(mux.downmix_to_stereo, "collapsed mix must force stereo");
+    }
+
+    #[test]
+    fn fc_preserve_with_speed_applies_atempo_per_track() {
+        // Post-mix filter (atempo for speed change) must apply to every
+        // track, not just one fold-down stream. Default mix, so no volume
+        // stage — the chain is the bare post filter per track.
+        let mux = build_audio_filter_complex(&[], 2, "atempo=2.0000", true);
+        let fc = mux.filter_complex.expect("post-filters force a graph");
+        assert!(fc.contains("[0:a:0]atempo=2.0000[a0]"), "graph: {fc}");
+        assert!(fc.contains("[0:a:1]atempo=2.0000[a1]"), "graph: {fc}");
         assert_eq!(mux.maps, vec!["[a0]", "[a1]"]);
         assert!(mux.needs_encode);
         assert!(!mux.downmix_to_stereo, "preserve must NOT force stereo");
     }
 
     #[test]
-    fn fc_preserve_with_speed_applies_atempo_per_track() {
-        // Post-mix filter (atempo for speed change) must apply to every kept
-        // track, not just one fold-down stream.
-        let mux = build_audio_filter_complex(&[], 2, "atempo=2.0000", true);
-        let fc = mux.filter_complex.expect("post-filters force a graph");
-        assert!(
-            fc.contains("[0:a:0]volume=1.0000,atempo=2.0000[a0]"),
-            "graph: {fc}"
-        );
-        assert!(
-            fc.contains("[0:a:1]volume=1.0000,atempo=2.0000[a1]"),
-            "graph: {fc}"
-        );
-        assert_eq!(mux.maps, vec!["[a0]", "[a1]"]);
-        assert!(mux.needs_encode);
-    }
-
-    #[test]
     fn fc_preserve_all_muted_still_emits_one_stream() {
-        // Edge case: user muted every track. We still need to give the muxer
-        // ONE audio stream, so synthesize silence rather than producing a file
-        // with no audio at all.
+        // Edge case: user muted every track. All-muted is a non-default mix,
+        // so it routes through the downmix path, which synthesizes silence —
+        // the muxer still gets ONE audio stream rather than none.
         let mix = vec![gain(0, 0.0), gain(1, 0.0)];
         let mux = build_audio_filter_complex(&mix, 2, "", true);
         let fc = mux
             .filter_complex
             .expect("preserve + all-muted needs anullsrc");
         assert!(fc.contains("anullsrc"), "graph: {fc}");
-        assert_eq!(mux.maps, vec!["[a0]"]);
+        assert_eq!(mux.maps, vec!["[aout]"]);
         assert!(mux.needs_encode);
+        assert!(mux.downmix_to_stereo);
     }
 
     // ----- Property tests -----
@@ -1818,8 +1809,9 @@ mod tests {
 
     #[test]
     fn output_args_preserve_per_track_encode_no_downmix() {
-        let mix = vec![gain(0, 0.5), gain(1, 1.0)];
-        let mux = build_audio_filter_complex(&mix, 2, "", true);
+        // The surviving per-track-encode case: preserve + default mix with a
+        // speed filter re-encodes each track but must not force stereo/48k.
+        let mux = build_audio_filter_complex(&[], 2, "atempo=2.0000", true);
         let mut args: Vec<String> = Vec::new();
         push_audio_output_args(&mut args, &mux, 192);
         let joined = args.join(" ");
@@ -1837,11 +1829,12 @@ mod tests {
 
     #[test]
     fn push_maps_emits_one_arg_per_stream() {
-        let mix = vec![gain(0, 0.5), gain(1, 0.7), gain(2, 1.0)];
-        let mux = build_audio_filter_complex(&mix, 3, "", true);
+        // Preserve + default mix + speed keeps tracks separate — the only
+        // remaining multi-map shape now that a non-default mix collapses.
+        let mux = build_audio_filter_complex(&[], 3, "atempo=2.0000", true);
         let mut args: Vec<String> = Vec::new();
         push_audio_maps(&mut args, &mux);
-        // 3 surviving tracks → 3 (-map, label) pairs = 6 args
+        // 3 tracks → 3 (-map, label) pairs = 6 args
         assert_eq!(args.len(), 6);
         assert_eq!(args[0], "-map");
         assert_eq!(args[1], "[a0]");
