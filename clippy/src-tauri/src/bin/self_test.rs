@@ -268,6 +268,21 @@ fn main() {
         ),
     );
 
+    // 10a. End-to-end encode at normal priority (before 10b raises it —
+    //       GPU priority is process-wide and sticky). Required: this is the
+    //       replay buffer's whole hot path.
+    let r = run("encode_pipeline", true, pretty, check_encode_pipeline);
+    tally(
+        true,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 10b. Scheduling priority (MMCSS + GPU). Optional — capture still runs
     //      at normal priority when either call is refused.
     let r = run(
@@ -506,6 +521,135 @@ fn check_hw_encoders() -> Result<String, String> {
         info.hw_encoders.len(),
         info.hw_encoders.join(", ")
     ))
+}
+
+/// Production capture → convert → HW encode chain on the primary monitor for
+/// `secs`, paced at 60 fps like the worker. Returns a summary or an error
+/// naming where the chain stalled. A healthy encoder emits ~one packet per
+/// submitted frame (minus a few frames of pipeline latency).
+#[cfg(windows)]
+fn run_encode_pipeline(secs: f64) -> Result<String, String> {
+    use clippy_lib::replay::capture::windows_impl::{
+        capture_item_for_monitor, create_d3d11_device, extract_texture_from_frame,
+        open_capture_session_for,
+    };
+    use clippy_lib::replay::encoder::windows_impl::{
+        create_h264_encoder_hw_async, mf_shutdown, mf_startup, process_output_async,
+        submit_nv12_texture,
+    };
+    use clippy_lib::replay::vproc::windows_impl::VideoProcessor;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaEventGenerator, METransformHaveOutput, METransformNeedInput,
+        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MF_EVENT_FLAG_NO_WAIT,
+    };
+
+    let mons = clippy_lib::replay::capture::list_monitors();
+    let primary = mons
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| mons.first())
+        .ok_or_else(|| "no monitor to capture".to_string())?;
+    let h: isize = primary
+        .hmonitor
+        .parse()
+        .map_err(|e| format!("parse hmonitor: {e}"))?;
+
+    let bundle = create_d3d11_device().map_err(|e| format!("D3D11: {e}"))?;
+    let item = capture_item_for_monitor(HMONITOR(h as *mut _))
+        .map_err(|e| format!("capture item: {e}"))?;
+    let size = item.Size().map_err(|e| format!("item size: {e}"))?;
+    let (src_w, src_h) = (size.Width as u32, size.Height as u32);
+    let (enc_w, enc_h) = ((src_w + 15) & !15, (src_h + 15) & !15);
+    let session =
+        open_capture_session_for(&item, &bundle.device).map_err(|e| format!("session: {e}"))?;
+    let vp = VideoProcessor::new(
+        &bundle.device,
+        &bundle.context,
+        src_w,
+        src_h,
+        enc_w,
+        enc_h,
+        60,
+    )
+    .map_err(|e| format!("video processor: {e}"))?;
+    mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
+    let (encoder, _dm, name, report) = create_h264_encoder_hw_async(
+        &bundle.device,
+        enc_w,
+        enc_h,
+        30_000,
+        60,
+        1,
+        clippy_lib::replay::EncoderPreference::Auto,
+        Some(1),
+    )
+    .map_err(|e| format!("HW encoder: {e}"))?;
+    let events: IMFMediaEventGenerator = encoder.cast().map_err(|e| e.to_string())?;
+    let nowait = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0);
+
+    let (mut need_input, mut have_frame) = (false, false);
+    let (mut captured, mut submitted, mut packets, mut need_events) = (0u32, 0u32, 0u32, 0u32);
+    let frame = std::time::Duration::from_micros(16_667);
+    let t0 = Instant::now();
+    let mut next_slot = 0u32;
+    while t0.elapsed().as_secs_f64() < secs {
+        while let Ok(ev) = unsafe { events.GetEvent(nowait) } {
+            let t = unsafe { ev.GetType() }.unwrap_or(0);
+            if t == METransformNeedInput.0 as u32 {
+                need_input = true;
+                need_events += 1;
+            } else if t == METransformHaveOutput.0 as u32 {
+                if let Ok(Some(_)) = process_output_async(&encoder) {
+                    packets += 1;
+                }
+            }
+        }
+        let slot = (t0.elapsed().as_micros() / frame.as_micros()) as u32;
+        if need_input && slot >= next_slot {
+            if let Ok(f) = session.frame_pool.TryGetNextFrame() {
+                captured += 1;
+                if let Ok(tex) = extract_texture_from_frame(&f) {
+                    have_frame |= vp.convert(&tex).is_ok();
+                }
+                let _ = f.Close();
+            }
+            if have_frame {
+                let pts = slot as i64 * 166_666;
+                submit_nv12_texture(&encoder, vp.nv12_texture(), pts, 166_666)
+                    .map_err(|e| format!("ProcessInput after {submitted} frames: {e}"))?;
+                submitted += 1;
+                need_input = false;
+                next_slot = slot + 1;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let _ = session.session.Close();
+    drop(encoder);
+    mf_shutdown();
+
+    let mut detail = format!(
+        "{name} {enc_w}x{enc_h}: captured={captured} submitted={submitted} \
+         need_input_events={need_events} packets={packets} in {secs:.0}s"
+    );
+    if !report.notes.is_empty() {
+        detail.push_str(&format!(
+            " · encoder notes: {}",
+            report.notes.trim_end_matches("; ")
+        ));
+    }
+    if submitted < 10 || packets < submitted / 2 {
+        Err(format!("encoder stalled — {detail}"))
+    } else {
+        Ok(detail)
+    }
+}
+
+#[cfg(windows)]
+fn check_encode_pipeline() -> Result<String, String> {
+    run_encode_pipeline(2.0)
 }
 
 #[cfg(windows)]
