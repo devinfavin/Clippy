@@ -11,6 +11,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::io::ReaderStream;
 
+/// Read size per response-body chunk. `ReaderStream::new` defaults to 4 KiB,
+/// and every tokio `File` read is a `spawn_blocking` hop — ~1,500 hops/s per
+/// element at 50 Mbps, with the main video, the hover-thumb video, and every
+/// extracted audio track pulling at once. 256 KiB cuts that ~64×.
+const STREAM_CHUNK: usize = 256 * 1024;
+
 // ----- localhost media server -----
 //
 // Chromium plays HTTP files much more reliably than custom protocols, so we
@@ -117,7 +123,7 @@ pub(crate) async fn serve_file(
                     return (StatusCode::INTERNAL_SERVER_ERROR, "seek").into_response();
                 }
                 let limited = file.take(chunk_len);
-                let stream = ReaderStream::new(limited);
+                let stream = ReaderStream::with_capacity(limited, STREAM_CHUNK);
                 return Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, mime_str)
@@ -140,7 +146,7 @@ pub(crate) async fn serve_file(
         }
     }
 
-    let stream = ReaderStream::new(file);
+    let stream = ReaderStream::with_capacity(file, STREAM_CHUNK);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_str)
