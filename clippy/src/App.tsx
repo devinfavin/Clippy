@@ -701,8 +701,9 @@ function Editor() {
   );
 
   // Region containing the playhead (first match, sorted by inSecs already).
-  // Drives the PLAYBACK mix only — as the playhead crosses a region boundary,
-  // useAudioTracks switches gains to that region's mix in real time.
+  // Drives the PLAYBACK mix and the live speed preview — as the playhead
+  // crosses a region boundary, useAudioTracks switches gains to that
+  // region's mix and the player's rate follows its speed in real time.
   const playheadRegion = useMemo(
     () =>
       regions.find(
@@ -710,6 +711,14 @@ function Editor() {
       ) ?? null,
     [regions, currentTime],
   );
+  // Live speed preview: what the user watches matches what exports. The
+  // browser keeps pitch corrected by default; useAudioTracks mirrors the
+  // resulting ratechange onto its per-track audio elements.
+  const playheadSpeed = playheadRegion?.speed ?? 1;
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v && v.playbackRate !== playheadSpeed) v.playbackRate = playheadSpeed;
+  }, [playheadSpeed]);
   // Region that the AUDIO MIXER edits. Anchored to the user's explicit
   // selection (clicking a region in the rail) rather than the playhead so
   // muting a track on the selected region doesn't depend on whether the
