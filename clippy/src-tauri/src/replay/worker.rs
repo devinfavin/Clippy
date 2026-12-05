@@ -327,6 +327,16 @@ fn trim_buffer(buffer: &mut VecDeque<VideoPacket>, duration_pts: i64, max_bytes:
     }
 }
 
+/// Wall-clock frame pacing. Time since the shared epoch is cut into fixed
+/// `frame_duration_pts` slots; returns the slot to submit a frame in, or
+/// `None` while the current slot is already filled (`slot < next_slot`).
+/// Absolute slots mean a late poll costs nothing: the next frame still lands
+/// in the next slot instead of pushing every later deadline back.
+fn pacing_slot(elapsed_100ns: i64, frame_duration_pts: i64, next_slot: i64) -> Option<i64> {
+    let slot = elapsed_100ns / frame_duration_pts;
+    (slot >= next_slot).then_some(slot)
+}
+
 #[cfg(windows)]
 fn run_worker(
     target: CaptureTarget,
@@ -733,17 +743,19 @@ fn run_worker(
 
     // Buffer state.
     let mut buffer: VecDeque<VideoPacket> = VecDeque::with_capacity(4096);
-    let mut next_pts: i64 = 0;
     let mut have_pending_input = false;
 
-    // Pacing state. Wall-clock interval between submissions; PTS advances by
-    // one fixed-rate step per submission. This decouples saved-video timing
-    // from WGC's content-driven capture rate so:
+    // Pacing state. Wall-clock time since `epoch` is divided into fixed
+    // `frame_duration_pts` slots; at most one frame is submitted per slot,
+    // stamped with that slot's PTS. This decouples saved-video timing from
+    // WGC's content-driven capture rate so:
     //  - 30fps games don't play back at 2x speed
     //  - Static periods (loading screens, paused menus) don't compress
     //  - Unlocked-fps games don't oversaturate the encoder
-    let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
-    let mut last_submit_time = Instant::now();
+    // Slots are absolute, so poll-loop jitter can't accumulate into a lower
+    // frame rate (the old "interval since last submit" scheme overshot every
+    // interval by up to one poll tick and ran at ~56fps instead of 60).
+    let mut next_slot: i64 = 0;
     let mut nv12_ready = false;
 
     // Encoder fires NeedInput before any input has been submitted. Pump events
@@ -953,11 +965,13 @@ fn run_worker(
 
         // 3. Pacing-driven submission.
         //
-        // We feed the encoder one frame per `frame_interval` of wall-clock
-        // time. If WGC has a fresh BGRA frame, we convert it (overwriting
-        // the video processor's NV12 texture). If not — static window,
-        // capped-fps game, etc. — we just resubmit the previous NV12, which
-        // keeps PTS contiguous and saved-video playback smooth at FPS.
+        // We feed the encoder one frame per wall-clock slot. If WGC has a
+        // fresh BGRA frame, we convert it (overwriting the video processor's
+        // NV12 texture). If not — static window, capped-fps game, etc. — we
+        // just resubmit the previous NV12, which keeps PTS contiguous and
+        // saved-video playback smooth at FPS. A slot the encoder never asks
+        // input for (genuine back-pressure) is skipped, leaving an honest
+        // PTS gap rather than a burst of catch-up frames.
         //
         // The worker captures continuously; focus changes don't pause it
         // (the saved video reflects real-time game state including AFK
@@ -965,7 +979,10 @@ fn run_worker(
         // hotkey targets.
         if have_pending_input {
             let now = Instant::now();
-            if now.duration_since(last_submit_time) >= frame_interval {
+            // Wall-clock PTS aligned to the shared epoch keeps audio and
+            // video in sync regardless of scheduling jitter.
+            let elapsed_100ns = (now - epoch).as_nanos() as i64 / 100;
+            if let Some(slot) = pacing_slot(elapsed_100ns, frame_duration_pts, next_slot) {
                 let mut got_fresh_this_tick = false;
                 if let Ok(frame) = session.frame_pool.TryGetNextFrame() {
                     c_captured = c_captured.saturating_add(1);
@@ -1011,15 +1028,8 @@ fn run_worker(
                 }
 
                 if nv12_ready {
-                    // Wall-clock PTS aligned to the shared epoch — keeps
-                    // audio and video in sync regardless of pacing drift.
-                    // Quantize down to a frame_duration_pts boundary and
-                    // ensure strict monotonicity vs the previous frame.
-                    let elapsed_pts = (now - epoch).as_nanos() as i64 / 100;
-                    let mut pts = (elapsed_pts / frame_duration_pts) * frame_duration_pts;
-                    if pts <= next_pts && next_pts > 0 {
-                        pts = next_pts + frame_duration_pts;
-                    }
+                    // `slot >= next_slot` makes PTS strictly monotonic.
+                    let pts = slot * frame_duration_pts;
                     if submit_nv12_texture(&encoder, vp.nv12_texture(), pts, frame_duration_pts)
                         .is_ok()
                     {
@@ -1027,9 +1037,8 @@ fn run_worker(
                         if !got_fresh_this_tick {
                             c_duplicated = c_duplicated.saturating_add(1);
                         }
-                        next_pts = pts;
+                        next_slot = slot + 1;
                         have_pending_input = false;
-                        last_submit_time = now;
                     }
                 }
             }
@@ -1130,6 +1139,64 @@ mod tests {
 
     fn buf<I: IntoIterator<Item = (i64, bool)>>(it: I) -> VecDeque<VideoPacket> {
         it.into_iter().map(|(p, k)| vp(p, k)).collect()
+    }
+
+    /// Drive `pacing_slot` the way the worker loop does: poll every 2 ms plus
+    /// up to ~1.3 ms of scheduling overshoot, submit whenever it says so.
+    fn simulate_pacing(fps: i64, secs: i64) -> Vec<i64> {
+        let dur = 10_000_000 / fps;
+        let end = secs * 10_000_000;
+        let mut t: i64 = 0;
+        let mut next_slot = 0;
+        let mut rng: u32 = 0x9E37_79B9;
+        let mut pts = Vec::new();
+        while t < end {
+            if let Some(slot) = pacing_slot(t, dur, next_slot) {
+                pts.push(slot * dur);
+                next_slot = slot + 1;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            t += 20_000 + (rng % 13_000) as i64; // 2.0–3.3 ms in 100 ns units
+        }
+        pts
+    }
+
+    #[test]
+    fn pacing_holds_target_fps_under_poll_jitter() {
+        // Regression: the old "interval since last submit" scheme drifted to
+        // ~56fps at a 60fps target because every interval absorbed the poll
+        // overshoot. Absolute slots must land one frame per slot.
+        for fps in [30, 60, 144] {
+            let pts = simulate_pacing(fps, 10);
+            let expected = fps * 10;
+            assert!(
+                (pts.len() as i64 - expected).abs() <= 1,
+                "fps={fps}: {} frames in 10s, expected {expected}",
+                pts.len()
+            );
+        }
+    }
+
+    #[test]
+    fn pacing_pts_contiguous_and_grid_aligned() {
+        let dur = 10_000_000 / 60;
+        let pts = simulate_pacing(60, 5);
+        for w in pts.windows(2) {
+            assert_eq!(w[1] - w[0], dur, "gap or duplicate slot at {w:?}");
+        }
+        assert!(pts.iter().all(|p| p % dur == 0));
+    }
+
+    #[test]
+    fn pacing_skips_missed_slots_without_bursting() {
+        // Encoder back-pressure: nothing submitted for 5 slots. The next
+        // submit takes the CURRENT slot (honest gap), never the missed ones.
+        let dur = 166_666;
+        assert_eq!(pacing_slot(7 * dur + 10, dur, 2), Some(7));
+        // Same slot again → wait.
+        assert_eq!(pacing_slot(7 * dur + 50_000, dur, 8), None);
     }
 
     #[test]

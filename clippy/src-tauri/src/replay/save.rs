@@ -440,8 +440,10 @@ pub async fn write_and_mux(
 
     // Compute the actual framerate of the captured bitstream. The worker's
     // pacing targets `fps` (e.g. 60), but the encoder can back-pressure below
-    // that — observed on AMD's H.264 MFT producing ~56.5 fps under 2K capture
-    // load even when WGC was supplying fresh frames. The buffer then holds
+    // that, leaving skipped slots. (The ~56.5 fps once observed on AMD under
+    // 2K capture was mostly the worker's old pacing drift — fixed with
+    // absolute-slot pacing — but genuine back-pressure can still happen.)
+    // The buffer then holds
     // (say) 3376 packets spanning 60 s of wall-clock, but muxing at the
     // configured 60 fps stretches that into a 56.27 s video alongside the
     // 60 s audio — visible to the user as waveform/visual drift accumulating
