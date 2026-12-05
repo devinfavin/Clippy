@@ -1409,6 +1409,43 @@ function Editor() {
     duration,
   });
 
+  // Smooth playhead. Chromium fires `timeupdate` only ~4×/s, so driving the
+  // playhead and timecode from it stepped them in 250 ms jumps. While
+  // playing, a rAF loop writes both straight to the DOM; `currentTime` state
+  // still follows timeupdate for the region/mix/crop logic, and React's
+  // renders write the same nodes (the text via its own text node, so the
+  // two never fight over ownership). The loop-region wrap is checked here
+  // too so it lands within a frame of the out point instead of overshooting
+  // by up to 250 ms; the timeupdate copy remains for hidden-window playback,
+  // where rAF doesn't run.
+  const playheadElRef = useRef<HTMLDivElement>(null);
+  const timeTextRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!isPlaying || isScrubbing || duration <= 0) return;
+    let raf = 0;
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const v = videoRef.current;
+      if (!v || pendingSeekRef.current != null) return;
+      let t = v.currentTime;
+      const loopId = loopingRegionIdRef.current;
+      if (loopId) {
+        const r = regionsRef.current.find((x) => x.id === loopId);
+        if (r && t >= r.outSecs - 0.02) {
+          try { v.currentTime = r.inSecs; } catch {}
+          t = r.inSecs;
+        }
+      }
+      if (playheadElRef.current) {
+        playheadElRef.current.style.left = `${(t / duration) * 100}%`;
+      }
+      const text = timeTextRef.current?.firstChild;
+      if (text) text.nodeValue = fmtTime(t);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying, isScrubbing, duration]);
+
   const playheadPct = duration > 0 ? (currentTime / duration) * 100 : 0;
   const draftInPct = draftIn != null && duration > 0 ? (draftIn / duration) * 100 : null;
   const draftOutPct = draftOut != null && duration > 0 ? (draftOut / duration) * 100 : null;
@@ -1427,7 +1464,7 @@ function Editor() {
   //
   // Memoized so the StatusStrip's prop reference is stable across renders
   // that don't actually change what the strip should show — without this,
-  // every timeupdate (60 Hz) during normal playback creates a fresh object
+  // every timeupdate (~4 Hz) during normal playback creates a fresh object
   // and the strip re-renders even though the displayed content is identical.
   const statusContent = useMemo<StatusContent | null>(() => {
     if (phase.kind === "error") {
@@ -1796,7 +1833,7 @@ function Editor() {
       <StatusStrip content={statusContent} />
       <section className="transport-row">
         <div className="time-readout">
-          <span className="mono">{fmtTime(currentTime)}</span>
+          <span ref={timeTextRef} className="mono">{fmtTime(currentTime)}</span>
           <span className="dim mono"> / {fmtTime(duration)}</span>
         </div>
         {/* Draft chip — always in the DOM with a reserved slot; toggled via
@@ -1942,7 +1979,7 @@ function Editor() {
         {/* draft markers */}
         {draftInPct != null && <div className="marker mark-in" style={{ left: `${draftInPct}%` }} />}
         {draftOutPct != null && <div className="marker mark-out" style={{ left: `${draftOutPct}%` }} />}
-        <div className="playhead" style={{ left: `${playheadPct}%` }} />
+        <div ref={playheadElRef} className="playhead" style={{ left: `${playheadPct}%` }} />
         </div>
         {/* Hover tooltip — frame thumbnail + timecode at the cursor position.
             Lives OUTSIDE the .timeline-inner clip box so it can escape the
