@@ -144,6 +144,24 @@ pub mod windows_impl {
         }
     }
 
+    /// Ask the encoder to make the next input frame an IDR
+    /// (`CODECAPI_AVEncVideoForceKeyFrame`). Tries ICodecAPI, then the
+    /// attribute store — the same dual path the rate-control setters use,
+    /// since vendors honor different ones. Returns which path took.
+    pub fn force_keyframe(encoder: &IMFTransform) -> std::result::Result<&'static str, String> {
+        use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncVideoForceKeyFrame;
+        let codecapi =
+            match unsafe { icodecapi_set_value_u32(encoder, &CODECAPI_AVEncVideoForceKeyFrame, 1) }
+            {
+                Ok(()) => return Ok("icodecapi"),
+                Err(e) => e,
+            };
+        unsafe { encoder.GetAttributes() }
+            .and_then(|a| unsafe { a.SetUINT32(&CODECAPI_AVEncVideoForceKeyFrame, 1) })
+            .map(|()| "attr")
+            .map_err(|e| format!("icodecapi: {codecapi}; attr: {e}"))
+    }
+
     pub fn mf_startup() -> Result<()> {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }
     }

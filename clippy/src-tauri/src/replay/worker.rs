@@ -772,6 +772,15 @@ fn run_worker(
     // Buffer state.
     let mut buffer: VecDeque<VideoPacket> = VecDeque::with_capacity(4096);
     let mut have_pending_input = false;
+    // Latest SPS/PPS from the encoder, repeated onto keyframes that arrive
+    // without them so any trimmed buffer still starts decodable.
+    let mut parameter_sets: Option<Vec<u8>> = None;
+    // Forces IDRs when the encoder ignores the configured GOP (see
+    // KeyframeEnforcer). Auto keyframe interval enforces 2 s.
+    let mut keyframes = super::buffer::KeyframeEnforcer::new(
+        settings.keyframe_interval_secs.unwrap_or(2).max(1) as i64 * 10_000_000,
+    );
+    let mut logged_forced_keyframe = false;
 
     // Pacing state. Wall-clock time since `epoch` is divided into fixed
     // `frame_duration_pts` slots; at most one frame is submitted per slot,
@@ -987,6 +996,12 @@ fn run_worker(
             } else if etype == METransformHaveOutput.0 as u32 {
                 match process_output_async(&encoder) {
                     Ok(Some((data, pts, is_keyframe))) => {
+                        keyframes.on_output(pts, is_keyframe);
+                        let data = super::buffer::ensure_parameter_sets(
+                            data,
+                            is_keyframe,
+                            &mut parameter_sets,
+                        );
                         c_packets = c_packets.saturating_add(1);
                         c_bytes = c_bytes.saturating_add(data.len() as u64);
                         buffer.push_back(VideoPacket {
@@ -1069,6 +1084,23 @@ fn run_worker(
                 if nv12_ready {
                     // `slot >= next_slot` makes PTS strictly monotonic.
                     let pts = slot * frame_duration_pts;
+                    if keyframes.should_force(pts) {
+                        let forced = force_keyframe(&encoder);
+                        if !logged_forced_keyframe {
+                            logged_forced_keyframe = true;
+                            crate::diag(
+                                &app,
+                                match forced {
+                                    Ok(path) => format!(
+                                        "[replay] worker {target:?}: encoder is ignoring the keyframe interval — forcing keyframes (via {path})"
+                                    ),
+                                    Err(e) => format!(
+                                        "[replay] worker {target:?}: encoder is ignoring the keyframe interval and refused a forced keyframe ({e}) — saves may fail once the buffer fills"
+                                    ),
+                                },
+                            );
+                        }
+                    }
                     if submit_nv12_texture(&encoder, vp.nv12_texture(), pts, frame_duration_pts)
                         .is_ok()
                     {
