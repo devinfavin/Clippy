@@ -991,8 +991,8 @@ fn run_worker(
                     // Check before texture extraction so we don't waste a copy on
                     // frames we're about to discard via bail.
                     if let Ok(cs) = frame.ContentSize() {
-                        let dw = (cs.Width as i32 - pool_src_w as i32).abs();
-                        let dh = (cs.Height as i32 - pool_src_h as i32).abs();
+                        let dw = (cs.Width - pool_src_w as i32).abs();
+                        let dh = (cs.Height - pool_src_h as i32).abs();
                         if dw > CONTENT_MISMATCH_NOISE_PIXELS || dh > CONTENT_MISMATCH_NOISE_PIXELS
                         {
                             content_mismatch_streak = content_mismatch_streak.saturating_add(1);
