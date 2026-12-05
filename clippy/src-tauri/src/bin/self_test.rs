@@ -533,7 +533,15 @@ fn check_hw_encoders() -> Result<String, String> {
 /// naming where the chain stalled. A healthy encoder emits ~one packet per
 /// submitted frame (minus a few frames of pipeline latency).
 #[cfg(windows)]
-fn run_encode_pipeline(secs: f64) -> Result<String, String> {
+struct EncodeRun {
+    detail: String,
+    encoder_name: String,
+    /// Encoded packets as a replay worker would buffer them (SPS/PPS
+    /// repeated onto keyframes that lacked them).
+    packets: Vec<clippy_lib::replay::buffer::VideoPacket>,
+}
+
+fn run_encode_pipeline(secs: f64) -> Result<EncodeRun, String> {
     use clippy_lib::replay::capture::windows_impl::{
         capture_item_for_monitor, create_d3d11_device, extract_texture_from_frame,
         open_capture_session_for,
@@ -600,6 +608,13 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
 
     let (mut need_input, mut have_frame) = (false, false);
     let (mut captured, mut submitted, mut packets, mut need_events) = (0u32, 0u32, 0u32, 0u32);
+    let mut out: Vec<clippy_lib::replay::buffer::VideoPacket> = Vec::new();
+    let mut param_cache: Option<Vec<u8>> = None;
+    // Keyframes the encoder emitted, and how many already carried SPS/PPS.
+    let (mut keyframes, mut keyframes_with_sets) = (0u32, 0u32);
+    // Same keyframe enforcement as a replay worker (1 s GOP requested below).
+    let mut kf = clippy_lib::replay::buffer::KeyframeEnforcer::new(10_000_000);
+    let (mut forced, mut force_path, mut force_err) = (0u32, None, None);
     let frame = std::time::Duration::from_micros(16_667);
     let t0 = Instant::now();
     let mut next_slot = 0u32;
@@ -610,8 +625,25 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
                 need_input = true;
                 need_events += 1;
             } else if t == METransformHaveOutput.0 as u32 {
-                if let Ok(Some(_)) = process_output_async(&encoder) {
+                if let Ok(Some((data, pts, key))) = process_output_async(&encoder) {
                     packets += 1;
+                    kf.on_output(pts, key);
+                    if key {
+                        keyframes += 1;
+                        if clippy_lib::replay::buffer::parameter_sets(&data).is_some() {
+                            keyframes_with_sets += 1;
+                        }
+                    }
+                    let data = clippy_lib::replay::buffer::ensure_parameter_sets(
+                        data,
+                        key,
+                        &mut param_cache,
+                    );
+                    out.push(clippy_lib::replay::buffer::VideoPacket {
+                        data: std::sync::Arc::from(data.into_boxed_slice()),
+                        pts,
+                        is_keyframe: key,
+                    });
                 }
             }
         }
@@ -626,6 +658,13 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
             }
             if have_frame {
                 let pts = slot as i64 * 166_666;
+                if kf.should_force(pts) {
+                    forced += 1;
+                    match clippy_lib::replay::encoder::windows_impl::force_keyframe(&encoder) {
+                        Ok(path) => force_path = Some(path),
+                        Err(e) => force_err = Some(e),
+                    }
+                }
                 submit_nv12_texture(&encoder, vp.nv12_texture(), pts, 166_666)
                     .map_err(|e| format!("ProcessInput after {submitted} frames: {e}"))?;
                 submitted += 1;
@@ -641,7 +680,9 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
 
     let mut detail = format!(
         "{name} {enc_w}x{enc_h}: captured={captured} submitted={submitted} \
-         need_input_events={need_events} packets={packets} in {secs:.0}s"
+         need_input_events={need_events} packets={packets} in {secs:.0}s · \
+         keyframes={keyframes} (encoder sent SPS/PPS on {keyframes_with_sets}) · forced={forced} via {force_path:?}{}",
+        force_err.map(|e| format!(" (force error: {e})")).unwrap_or_default()
     );
     detail.push_str(&format!(" · probe: {probe_summary}"));
     if !report.notes.is_empty() {
@@ -653,13 +694,60 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
     if submitted < 10 || packets < submitted / 2 {
         Err(format!("encoder stalled — {detail}"))
     } else {
-        Ok(detail)
+        Ok(EncodeRun {
+            detail,
+            encoder_name: name,
+            packets: out,
+        })
     }
 }
 
 #[cfg(windows)]
 fn check_encode_pipeline() -> Result<String, String> {
-    run_encode_pipeline(2.0)
+    use clippy_lib::replay::save;
+
+    let run = run_encode_pipeline(3.0)?;
+    // Save as a replay buffer would after trimming: starting at the second
+    // keyframe, so the stream's very first IDR (the only one some encoders
+    // put SPS/PPS on) is gone. Same production save path, encoder name and
+    // all — on AMD that includes the SPS-rewrite pre-pass.
+    let second_key = run
+        .packets
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_keyframe)
+        .nth(1)
+        .map(|(i, _)| i)
+        .ok_or_else(|| format!("fewer than 2 keyframes in 3s · {}", run.detail))?;
+    let trimmed = &run.packets[second_key..];
+    let temp = std::env::temp_dir().join("clippy-self-test");
+    std::fs::create_dir_all(&temp).map_err(|e| format!("create temp dir: {e}"))?;
+    let out_mp4 = temp.join("encode-pipeline-output.mp4");
+    let _ = std::fs::remove_file(&out_mp4);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("build tokio runtime: {e}"))?;
+    let timings = rt
+        .block_on(save::write_and_mux(
+            trimmed,
+            &[],
+            60,
+            &run.encoder_name,
+            &out_mp4,
+            None,
+        ))
+        .map_err(|e| format!("save of trimmed buffer failed: {e} · {}", run.detail))?;
+    let (fps, dur) = timings
+        .probed
+        .ok_or_else(|| format!("saved MP4 didn't probe · {}", run.detail))?;
+    let _ = std::fs::remove_file(&out_mp4);
+    Ok(format!(
+        "{} · trimmed save OK ({} pkts → {fps:.2}fps, {dur:.2}s, bsf={}ms)",
+        run.detail,
+        trimmed.len(),
+        timings.bsf_pass_ms
+    ))
 }
 
 #[cfg(windows)]
