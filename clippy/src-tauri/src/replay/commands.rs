@@ -81,6 +81,19 @@ pub fn replay_start(
         return Err("replay buffer is already running".into());
     }
 
+    // Warm the encoder health probe now so the first worker spawn (usually
+    // when a game is focused, seconds later) finds the answer ready instead
+    // of waiting on the probe children. No-op after the first call.
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("clippy-encoder-probe".into())
+            .spawn(move || {
+                super::encoder_probe::stalled_hw_indices(&app);
+            });
+    }
+
     let mode = match capture_mode.unwrap_or(CaptureModeArg::PerWindow) {
         CaptureModeArg::PerWindow => {
             // Refresh allowlist only for per-window mode.

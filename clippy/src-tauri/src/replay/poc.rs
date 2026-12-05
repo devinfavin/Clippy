@@ -420,6 +420,7 @@ fn poc_gpu_full() -> Result<(Vec<u8>, usize, u32, u32, String), String> {
         1,
         super::EncoderPreference::Auto,
         Some(2),
+        &[],
     )
     .map_err(|e| format!("HW encoder: {e}"))?;
     let event_gen: IMFMediaEventGenerator = encoder

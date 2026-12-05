@@ -100,6 +100,11 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    // The encode step probes HW encoders by re-launching this binary with
+    // `--probe-encoder <index>` (see replay::encoder_probe).
+    if let Some(code) = clippy_lib::replay::encoder_probe::child_entry_from_args() {
+        std::process::exit(code);
+    }
     let pretty = std::env::args().any(|a| a == "--pretty");
 
     let mut required_total = 0u32;
@@ -575,6 +580,9 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
     )
     .map_err(|e| format!("video processor: {e}"))?;
     mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
+    // Same selection as a replay worker: out-of-process probe (uncached
+    // here), then skip whatever stalled.
+    let (stalled, probe_summary) = clippy_lib::replay::encoder_probe::resolve(None);
     let (encoder, _dm, name, report) = create_h264_encoder_hw_async(
         &bundle.device,
         enc_w,
@@ -584,6 +592,7 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
         1,
         clippy_lib::replay::EncoderPreference::Auto,
         Some(1),
+        &stalled,
     )
     .map_err(|e| format!("HW encoder: {e}"))?;
     let events: IMFMediaEventGenerator = encoder.cast().map_err(|e| e.to_string())?;
@@ -634,6 +643,7 @@ fn run_encode_pipeline(secs: f64) -> Result<String, String> {
         "{name} {enc_w}x{enc_h}: captured={captured} submitted={submitted} \
          need_input_events={need_events} packets={packets} in {secs:.0}s"
     );
+    detail.push_str(&format!(" · probe: {probe_summary}"));
     if !report.notes.is_empty() {
         detail.push_str(&format!(
             " · encoder notes: {}",

@@ -174,7 +174,7 @@ pub mod windows_impl {
         fps_den: u32,
     ) -> Result<IMFTransform> {
         use windows::Win32::Media::MediaFoundation::MFT_MESSAGE_COMMAND_FLUSH;
-        let (encoder, _name) = find_hardware_encoder().or_else(|_| find_software_encoder())?;
+        let (encoder, _name) = find_hardware_encoder(&[]).or_else(|_| find_software_encoder())?;
 
         let input_type: IMFMediaType = unsafe { MFCreateMediaType()? };
         unsafe {
@@ -218,12 +218,50 @@ pub mod windows_impl {
         Ok(encoder)
     }
 
-    fn find_hardware_encoder() -> Result<(IMFTransform, String)> {
-        enumerate_encoders(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+    /// `skip` holds indices into the HW enumeration order known to stall
+    /// (see `replay::encoder_probe`).
+    fn find_hardware_encoder(skip: &[usize]) -> Result<(IMFTransform, String)> {
+        enumerate_encoders(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, skip)
     }
 
     fn find_software_encoder() -> Result<(IMFTransform, String)> {
-        enumerate_encoders(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)
+        enumerate_encoders(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &[])
+    }
+
+    /// Number of hardware H.264 encoders MF enumerates — the index space
+    /// `skip` lists refer to.
+    pub fn hw_encoder_count() -> u32 {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        let output_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        let mut pactivates: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let ok = unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                None,
+                Some(&output_info as *const _),
+                &mut pactivates,
+                &mut count,
+            )
+        }
+        .is_ok();
+        if !pactivates.is_null() {
+            unsafe {
+                for i in 0..count as isize {
+                    let _ = (*pactivates.offset(i)).take();
+                }
+                CoTaskMemFree(Some(pactivates as *const _));
+            }
+        }
+        if ok {
+            count
+        } else {
+            0
+        }
     }
 
     /// Read MFT_FRIENDLY_NAME_Attribute from an IMFActivate. Empty string if
@@ -250,6 +288,7 @@ pub mod windows_impl {
 
     fn enumerate_encoders(
         flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
+        skip: &[usize],
     ) -> Result<(IMFTransform, String)> {
         let output_info = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -278,15 +317,18 @@ pub mod windows_impl {
         // unused slot leaks an MF activate object. On HW MFT enumeration this
         // can pin NVENC encoder sessions and exhaust the consumer driver's
         // ~3-session cap across repeated worker spawns.
+        // First slot not known to stall; if every slot is listed, slot 0
+        // (the pre-probe behaviour) rather than no encoder at all.
+        let slot = (0..count as usize).find(|i| !skip.contains(i)).unwrap_or(0) as isize;
         let (encoder, name) = unsafe {
-            let activate = (*pactivates).as_ref().unwrap();
+            let activate = (*pactivates.offset(slot)).as_ref().unwrap();
             let name = activate_friendly_name(activate);
             let t: IMFTransform = activate.ActivateObject()?;
             (t, name)
         };
         unsafe {
-            // Drop every remaining slot (slot 0 was activated above; activation
-            // doesn't consume its ref, so it still needs Release too).
+            // Drop every slot (the activated one too — activation doesn't
+            // consume its ref, so it still needs Release).
             for i in 0..count as isize {
                 let _ = (*pactivates.offset(i)).take();
             }
@@ -496,6 +538,7 @@ pub mod windows_impl {
         fps_den: u32,
         preference: crate::replay::EncoderPreference,
         keyframe_interval_secs: Option<u32>,
+        skip_hw: &[usize],
     ) -> Result<(
         IMFTransform,
         IMFDXGIDeviceManager,
@@ -504,7 +547,7 @@ pub mod windows_impl {
     )> {
         use windows::Win32::Media::MediaFoundation::MF_TRANSFORM_ASYNC_UNLOCK;
 
-        let (encoder, encoder_name) = pick_encoder(preference)?;
+        let (encoder, encoder_name) = pick_encoder(preference, skip_hw)?;
 
         // Unlock async mode — required before any other configuration call.
         let attrs = unsafe { encoder.GetAttributes()? };
@@ -715,24 +758,29 @@ pub mod windows_impl {
     /// its friendly name (used for the worker init diag entry — which encoder
     /// did we actually get?). Auto / Software use the existing helpers; the
     /// vendor variants pick by friendly-name substring with Auto fallback.
-    fn pick_encoder(pref: crate::replay::EncoderPreference) -> Result<(IMFTransform, String)> {
+    fn pick_encoder(
+        pref: crate::replay::EncoderPreference,
+        skip: &[usize],
+    ) -> Result<(IMFTransform, String)> {
         use crate::replay::EncoderPreference as P;
+        let hw = || find_hardware_encoder(skip);
         match pref {
-            P::Auto => find_hardware_encoder().or_else(|_| find_software_encoder()),
+            P::Auto => hw().or_else(|_| find_software_encoder()),
             P::Software => find_software_encoder(),
-            P::Nvenc => find_hw_encoder_by_substring(&["nvidia", "nvenc"])
-                .or_else(|_| find_hardware_encoder()),
-            P::Amf => {
-                find_hw_encoder_by_substring(&["amd", "amf"]).or_else(|_| find_hardware_encoder())
-            }
-            P::Qsv => find_hw_encoder_by_substring(&["intel", "qsv", "quick sync"])
-                .or_else(|_| find_hardware_encoder()),
+            P::Nvenc => find_hw_encoder_by_substring(&["nvidia", "nvenc"], skip).or_else(|_| hw()),
+            P::Amf => find_hw_encoder_by_substring(&["amd", "amf"], skip).or_else(|_| hw()),
+            P::Qsv => find_hw_encoder_by_substring(&["intel", "qsv", "quick sync"], skip)
+                .or_else(|_| hw()),
         }
     }
 
     /// Enumerate HW H.264 encoders and activate the first one whose friendly
-    /// name contains any of the provided substrings (case-insensitive).
-    fn find_hw_encoder_by_substring(needles: &[&str]) -> Result<(IMFTransform, String)> {
+    /// name contains any of the provided substrings (case-insensitive),
+    /// passing over indices in `skip`.
+    fn find_hw_encoder_by_substring(
+        needles: &[&str],
+        skip: &[usize],
+    ) -> Result<(IMFTransform, String)> {
         use windows::Win32::System::Com::CoTaskMemFree;
 
         let output_info = MFT_REGISTER_TYPE_INFO {
@@ -763,6 +811,9 @@ pub mod windows_impl {
             for i in 0..count as isize {
                 if chosen.is_some() {
                     break;
+                }
+                if skip.contains(&(i as usize)) {
+                    continue;
                 }
                 let entry = &*pactivates.offset(i);
                 let Some(act) = entry else { continue };

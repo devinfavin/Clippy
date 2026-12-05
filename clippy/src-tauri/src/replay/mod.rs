@@ -6,6 +6,8 @@ pub mod commands;
 pub mod convert;
 pub mod coordinator;
 pub mod encoder;
+#[cfg(windows)]
+pub mod encoder_probe;
 pub mod focus;
 pub mod games;
 #[cfg(feature = "poc")]

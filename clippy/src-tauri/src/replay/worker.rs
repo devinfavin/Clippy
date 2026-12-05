@@ -439,6 +439,9 @@ fn run_worker(
         .map_err(|e| format!("video processor: {e}"))?;
 
         mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
+        // HW encoder slots known to stall (out-of-process probe, cached per
+        // driver). First worker of the process may wait ~1–2 s for it.
+        let stalled = super::encoder_probe::stalled_hw_indices(&app);
         let (encoder, device_manager, encoder_name, rate_report) = create_h264_encoder_hw_async(
             &bundle.device,
             enc_w,
@@ -448,6 +451,7 @@ fn run_worker(
             1,
             settings.encoder_preference,
             settings.keyframe_interval_secs,
+            stalled,
         )
         .map_err(|e| format!("HW encoder: {e}"))?;
         let event_gen: IMFMediaEventGenerator = encoder
