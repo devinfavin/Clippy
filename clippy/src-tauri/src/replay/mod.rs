@@ -667,7 +667,8 @@ pub(super) async fn finish_save(
     crate::diag(
         app,
         format!(
-            "[replay] save · video {}ms ({:.1}MB, {}) · pcm {}ms ({:.1}MB) · bsf {}ms · ffmpeg {}ms · probe {}ms · total {}ms · eff_fps={:.2}/cfg={}",
+            "[replay] save · {} · video {}ms ({:.1}MB, {}) · audio {}ms ({:.1}MB) · bsf {}ms · ffmpeg {}ms · probe {}ms · total {}ms · eff_fps={:.2}/cfg={}",
+            timings.muxer,
             timings.h264_write_ms,
             timings.h264_bytes as f64 / (1024.0 * 1024.0),
             if timings.video_secs.is_some() {

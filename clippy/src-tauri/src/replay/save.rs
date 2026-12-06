@@ -202,6 +202,10 @@ pub(crate) fn needs_bsf_pass(encoder_name: &str) -> bool {
 /// `save · h264 130ms · pcm 22ms · bsf 800ms · ffmpeg 410ms · total 1342ms` —
 /// pinpointing where a slow save spent its time.
 pub struct SaveTimings {
+    /// "in-process" (video + live-encoded AAC written straight to the
+    /// output, no ffmpeg) or "ffmpeg" (fallback: a PCM track, or video the
+    /// MP4 writer rejected).
+    pub muxer: &'static str,
     pub h264_write_ms: u64,
     pub pcm_write_ms: u64,
     pub bsf_pass_ms: u64,
@@ -361,6 +365,67 @@ pub async fn write_and_mux(
                         name = track.name
                     ),
                 );
+            }
+        }
+    }
+
+    // Preferred: everything in-process — video with its real timestamps
+    // plus the live-encoded AAC tracks, written straight to the output in
+    // one sequential pass (moov first). No ffmpeg, no temp files, no audio
+    // encode. Needs every captured track to be AAC; a PCM track (an endpoint
+    // that refused conversion) or video the writer rejects (B-frames) takes
+    // the ffmpeg path below.
+    let all_aac = audio_tracks
+        .iter()
+        .all(|t| t.packets.is_empty() || matches!(t.format.codec, AudioCodec::Aac { .. }));
+    if all_aac {
+        emit_stage("muxing");
+        match mux_in_process(packets, audio_tracks, width, height, out_mp4).await {
+            Ok(m) => {
+                if let Some((app, _)) = progress {
+                    if m.skipped_leading > 0 {
+                        crate::diag(
+                            app,
+                            format!(
+                                "[replay] save · dropped {} leading packet(s) before the first keyframe",
+                                m.skipped_leading
+                            ),
+                        );
+                    }
+                    for (i, captured, silent) in &m.aligned {
+                        crate::diag(
+                            app,
+                            format!(
+                                "[replay] save · audio[{i}] aligned to first video frame: {captured} AAC frames + {silent} silent"
+                            ),
+                        );
+                    }
+                }
+                emit_stage("finalizing");
+                let probe_start = Instant::now();
+                let probed = probe_saved_clip(out_mp4).await;
+                return Ok(SaveTimings {
+                    muxer: "in-process",
+                    h264_write_ms: m.mux_ms,
+                    pcm_write_ms: 0,
+                    bsf_pass_ms: 0,
+                    ffmpeg_mux_ms: 0,
+                    probe_ms: probe_start.elapsed().as_millis() as u64,
+                    total_ms: total_start.elapsed().as_millis() as u64,
+                    h264_bytes: packets.iter().map(|p| p.data.len() as u64).sum(),
+                    pcm_bytes: m.audio_bytes,
+                    probed,
+                    effective_fps: effective_fps(packets, fps),
+                    video_secs: Some(m.video_secs),
+                });
+            }
+            Err(e) => {
+                if let Some((app, _)) = progress {
+                    crate::diag(
+                        app,
+                        format!("[replay] save · in-process mux unavailable ({e}) — using ffmpeg"),
+                    );
+                }
             }
         }
     }
@@ -575,6 +640,7 @@ pub async fn write_and_mux(
     let probe_ms = probe_start.elapsed().as_millis() as u64;
 
     Ok(SaveTimings {
+        muxer: "ffmpeg",
         h264_write_ms,
         pcm_write_ms,
         bsf_pass_ms,
@@ -694,6 +760,83 @@ fn effective_fps(packets: &[VideoPacket], fps: u32) -> f64 {
         }
     }
     fps as f64
+}
+
+/// What `mux_in_process` did, for the save diag.
+struct InProcessMux {
+    mux_ms: u64,
+    audio_bytes: u64,
+    video_secs: f64,
+    skipped_leading: usize,
+    /// `(track index, captured frames, silent frames)` per written track.
+    aligned: Vec<(usize, usize, usize)>,
+}
+
+/// Write video + every AAC track straight to `out_mp4` (see `mp4`), each
+/// audio track laid onto the timeline of the video's first keyframe by
+/// `aac::align_frames`. Runs on a blocking thread — it writes the whole clip.
+async fn mux_in_process(
+    packets: &[VideoPacket],
+    audio_tracks: &[AudioTrackSnapshot],
+    width: u32,
+    height: u32,
+    out_mp4: &Path,
+) -> Result<InProcessMux, String> {
+    let packets = packets.to_vec();
+    let audio_tracks = audio_tracks.to_vec();
+    let out = out_mp4.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use super::aac::{align_frames, frame_duration, FrameRef};
+        use super::mp4::{write_mp4, AudioTrackInput};
+        let start = std::time::Instant::now();
+        let v0 = packets
+            .iter()
+            .find(|p| p.is_keyframe)
+            .map(|p| p.pts)
+            .ok_or("no keyframe in buffer")?;
+        let mut inputs = Vec::new();
+        let mut aligned = Vec::new();
+        let mut audio_bytes = 0u64;
+        for (i, t) in audio_tracks.iter().enumerate() {
+            let AudioCodec::Aac { silent_frame } = &t.format.codec else {
+                continue;
+            };
+            if t.packets.is_empty() {
+                continue;
+            }
+            let pts: Vec<i64> = t.packets.iter().map(|p| p.pts).collect();
+            let refs = align_frames(&pts, v0, frame_duration(t.format.sample_rate));
+            if refs.is_empty() {
+                continue;
+            }
+            let silent = refs.iter().filter(|r| **r == FrameRef::Silent).count();
+            let frames: Vec<&[u8]> = refs
+                .iter()
+                .map(|r| match r {
+                    FrameRef::Captured(k) => &*t.packets[*k].data,
+                    FrameRef::Silent => &**silent_frame,
+                })
+                .collect();
+            audio_bytes += frames.iter().map(|f| f.len() as u64).sum::<u64>();
+            aligned.push((i, refs.len() - silent, silent));
+            inputs.push(AudioTrackInput {
+                name: &t.name,
+                sample_rate: t.format.sample_rate,
+                channels: t.format.channels,
+                frames,
+            });
+        }
+        let v = write_mp4(&packets, width, height, &inputs, &out)?;
+        Ok(InProcessMux {
+            mux_ms: start.elapsed().as_millis() as u64,
+            audio_bytes,
+            video_secs: (v.end_pts - v.first_pts) as f64 / 10_000_000.0,
+            skipped_leading: v.skipped_leading,
+            aligned,
+        })
+    })
+    .await
+    .map_err(|e| format!("mux task: {e}"))?
 }
 
 /// Write one live-encoded AAC track as ADTS, laid onto a gapless timeline

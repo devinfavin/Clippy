@@ -24,6 +24,7 @@ pub struct WorkerSnapshot {
     pub audio_tracks: Vec<AudioTrackSnapshot>,
 }
 
+#[derive(Clone)]
 pub struct AudioTrackSnapshot {
     pub format: AudioFormat,
     pub packets: Vec<AudioPacket>,

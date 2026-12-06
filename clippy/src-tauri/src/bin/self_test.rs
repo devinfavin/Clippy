@@ -1421,18 +1421,62 @@ fn check_save_path() -> Result<String, String> {
     clippy_lib::replay::encoder::windows_impl::mf_startup()
         .map_err(|e| format!("MFStartup: {e}"))?;
     let late = aac_tone("late", 0.25, 4.0);
+    let early = aac_tone("early", -0.5, 6.0);
     clippy_lib::replay::encoder::windows_impl::mf_shutdown();
     if co.is_ok() {
         unsafe { windows::Win32::System::Com::CoUninitialize() };
     }
-    let audio = [tone("early", -0.5, 6.0), late?];
+    let (late, early) = (late?, early?);
+
+    // A: a PCM track forces the ffmpeg path (endpoint that refused
+    //    conversion); B: all-AAC takes the in-process muxer.
+    let a = save_and_check(
+        &rt,
+        &packets,
+        &[tone("early", -0.5, 6.0), late.clone()],
+        &out_mp4,
+        "ffmpeg",
+    )
+    .map_err(|e| format!("ffmpeg path: {e}"))?;
+    let b = save_and_check(&rt, &packets, &[early, late], &out_mp4, "in-process")
+        .map_err(|e| format!("in-process path: {e}"))?;
+
+    // Cleanup (best-effort; temp dir survives for inspection on failure).
+    // CLIPPY_SELFTEST_KEEP=1 keeps the in-process output for inspection.
+    let _ = std::fs::remove_file(&fixture_h264);
+    if std::env::var_os("CLIPPY_SELFTEST_KEEP").is_none() {
+        let _ = std::fs::remove_file(&out_mp4);
+    }
+    Ok(format!(
+        "fixture {h264_size}B + early/late audio tracks · {a} · {b}"
+    ))
+}
+
+/// Save `packets` + `audio` through the production pipeline and check the
+/// result: the expected muxer ran, 60 fps / ~5 s video, both audio tracks
+/// start at 0 (early one trimmed to ~5.5 s, late one padded to ~4.25 s),
+/// track names survive, and ffmpeg decodes every stream without an error.
+#[cfg(windows)]
+fn save_and_check(
+    rt: &tokio::runtime::Runtime,
+    packets: &[clippy_lib::replay::buffer::VideoPacket],
+    audio: &[clippy_lib::replay::worker::AudioTrackSnapshot],
+    out_mp4: &std::path::Path,
+    expect_muxer: &str,
+) -> Result<String, String> {
+    use clippy_lib::replay::save;
+    let _ = std::fs::remove_file(out_mp4);
     let timings = rt
         .block_on(save::write_and_mux(
-            &packets, &audio, 60, "libx264", 320, 240, &out_mp4, None,
+            packets, audio, 60, "libx264", 320, 240, out_mp4, None,
         ))
         .map_err(|e| format!("write_and_mux: {e}"))?;
-
-    // Stage 3: assertions.
+    if timings.muxer != expect_muxer {
+        return Err(format!(
+            "muxed by {} — expected {expect_muxer}",
+            timings.muxer
+        ));
+    }
     let (fps, dur) = timings
         .probed
         .ok_or("post-save ffprobe did not return a result (probe sidecar missing?)")?;
@@ -1444,45 +1488,6 @@ fn check_save_path() -> Result<String, String> {
     if !(4.5..=5.5).contains(&dur) {
         return Err(format!("muxed duration {dur:.2}s outside [4.5, 5.5]"));
     }
-    // Audio aligned to the first video frame: start times and durations.
-    let probe = save::ffprobe_path().map_err(|e| format!("resolve ffprobe: {e}"))?;
-    let streams = std::process::Command::new(&probe)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,start_time,duration",
-            "-of",
-            "csv=p=0",
-            out_mp4.to_string_lossy().as_ref(),
-        ])
-        .output()
-        .map_err(|e| format!("ffprobe spawn: {e}"))?;
-    let listing = String::from_utf8_lossy(&streams.stdout).to_string();
-    let audio_rows: Vec<(f64, f64)> = listing
-        .lines()
-        .filter(|l| l.starts_with("audio"))
-        .filter_map(|l| {
-            let mut f = l.split(',').skip(1);
-            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
-        })
-        .collect();
-    let near = |a: f64, b: f64| (a - b).abs() <= 0.05;
-    match audio_rows.as_slice() {
-        [(s0, d0), (s1, d1)]
-            if near(*s0, 0.0)
-                && near(*d0, 5.5)
-                && near(*s1, 0.0)
-                && (4.15..=4.3).contains(d1) => {}
-        _ => {
-            return Err(format!(
-                "audio not aligned to the first video frame (want early: trimmed to 5.5 s, late: padded to 4.25 s, both from 0) — ffprobe: {}",
-                listing.trim().replace(['\r', '\n'], " | ")
-            ))
-        }
-    }
-
-    // bsf gate correctness: libx264 must NOT trigger the pre-pass.
     if timings.bsf_pass_ms != 0 {
         return Err(format!(
             "bsf gate misfire — expected skip on libx264, got {}ms",
@@ -1490,12 +1495,79 @@ fn check_save_path() -> Result<String, String> {
         ));
     }
 
-    // Cleanup (best-effort; temp dir survives for inspection on failure).
-    let _ = std::fs::remove_file(&fixture_h264);
-    let _ = std::fs::remove_file(&out_mp4);
-
+    let probe = save::ffprobe_path().map_err(|e| format!("resolve ffprobe: {e}"))?;
+    let run = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new(&probe)
+            .args(args)
+            .arg(out_mp4)
+            .output()
+            .map_err(|e| format!("ffprobe spawn: {e}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    // Audio aligned to the first video frame: start times and durations.
+    let listing = run(&[
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,start_time,duration",
+        "-of",
+        "csv=p=0",
+    ])?;
+    let rows: Vec<(f64, f64)> = listing
+        .lines()
+        .filter(|l| l.starts_with("audio"))
+        .filter_map(|l| {
+            let mut f = l.split(',').skip(1);
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    let near0 = |a: f64| a.abs() <= 0.05;
+    match rows.as_slice() {
+        [(s0, d0), (s1, d1)]
+            if near0(*s0)
+                && near0(*s1)
+                && (5.4..=5.55).contains(d0)
+                && (4.15..=4.3).contains(d1) => {}
+        _ => {
+            return Err(format!(
+                "audio not aligned to the first video frame (want early ~5.5 s, late ~4.25 s, both from 0) — ffprobe: {}",
+                listing.trim().replace(['\r', '\n'], " | ")
+            ))
+        }
+    }
+    // Track names, where the editor's probe reads them.
+    let tags = run(&[
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream_tags=title,name",
+        "-of",
+        "csv=p=0",
+    ])?;
+    if !(tags.contains("early") && tags.contains("late")) {
+        return Err(format!(
+            "track names lost — ffprobe tags: {}",
+            tags.trim().replace(['\r', '\n'], " | ")
+        ));
+    }
+    // Decode everything: catches bad sample tables / avcC / esds that
+    // ffprobe's header read wouldn't.
+    let ffmpeg = save::ffmpeg_path()?;
+    let decode = std::process::Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(out_mp4)
+        .args(["-map", "0", "-f", "null", "-"])
+        .output()
+        .map_err(|e| format!("ffmpeg decode spawn: {e}"))?;
+    let errors = String::from_utf8_lossy(&decode.stderr);
+    if !decode.status.success() || !errors.trim().is_empty() {
+        return Err(format!("decode errors: {}", errors.trim()));
+    }
     Ok(format!(
-        "fixture {}B + offset PCM and AAC tracks → MP4 ({:.2}fps, {:.2}s, audio aligned, bsf=0ms, mux={}ms, probe={}ms)",
-        h264_size, fps, dur, timings.ffmpeg_mux_ms, timings.probe_ms
+        "{}: {fps:.2}fps {dur:.2}s, audio aligned, names kept, decodes clean ({}ms mux)",
+        timings.muxer,
+        timings.h264_write_ms + timings.ffmpeg_mux_ms
     ))
 }
