@@ -327,6 +327,56 @@ fn trim_buffer(buffer: &mut VecDeque<VideoPacket>, duration_pts: i64, max_bytes:
     }
 }
 
+/// The device a resolved saved selection should capture, as `(index into the
+/// saved lists, endpoint ID)` — logging remaps and skips. `None` for devices
+/// that aren't connected or duplicate one already being captured.
+#[cfg(windows)]
+fn usable_device(
+    app: &tauri::AppHandle,
+    res: &super::audio::DeviceResolution,
+    names: &[String],
+    kind: &str,
+) -> Option<(usize, String)> {
+    use super::audio::DeviceResolution as R;
+    let label = |index: usize, id: &str| match names.get(index).filter(|n| !n.is_empty()) {
+        Some(n) => format!("\"{n}\" ({id})"),
+        None => format!("{kind} {id}"),
+    };
+    match res {
+        R::Present { index, id } => Some((*index, id.clone())),
+        R::Remapped { index, from, to } => {
+            crate::diag(
+                app,
+                format!(
+                    "[replay] audio: {} is back under a new device ID {to} — capturing it there",
+                    label(*index, from)
+                ),
+            );
+            Some((*index, to.clone()))
+        }
+        R::Duplicate { index, id, of } => {
+            crate::diag(
+                app,
+                format!(
+                    "[replay] audio: {} is the same device as {of}, already captured — skipping",
+                    label(*index, id)
+                ),
+            );
+            None
+        }
+        R::Missing { index, id } => {
+            crate::diag(
+                app,
+                format!(
+                    "[replay] audio: {} is not connected — skipping (remove it in Settings → Replay if it's gone for good)",
+                    label(*index, id)
+                ),
+            );
+            None
+        }
+    }
+}
+
 /// Wall-clock frame pacing. Time since the shared epoch is cut into fixed
 /// `frame_duration_pts` slots; returns the slot to submit a frame in, or
 /// `None` while the current slot is already filled (`slot < next_slot`).
@@ -647,7 +697,19 @@ fn run_worker(
         }
     }
 
-    for (i, device_id) in settings.audio_device_ids.iter().enumerate() {
+    // Saved selections are resolved against what's connected now: endpoint
+    // IDs change when virtual-device drivers reinstall, so a missing ID is
+    // re-found by its saved Windows name (see `audio::resolve_saved_devices`).
+    let outputs = super::audio::resolve_saved_devices(
+        &settings.audio_device_ids,
+        &settings.audio_device_os_names,
+        &super::audio::enumerate_render_devices(),
+    );
+    for res in &outputs {
+        let Some((i, device_id)) = usable_device(&app, res, &settings.audio_device_names, "device")
+        else {
+            continue;
+        };
         match super::audio::AudioCaptureHandle::start(
             Some(device_id.clone()),
             epoch,
@@ -690,7 +752,20 @@ fn run_worker(
     // start path so the WASAPI client is opened without the loopback flag;
     // opening Sonar's virtual "Microphone" render endpoint as loopback (what
     // the old code did) returned silence.
-    for (i, device_id) in settings.audio_input_device_ids.iter().enumerate() {
+    let inputs = super::audio::resolve_saved_devices(
+        &settings.audio_input_device_ids,
+        &settings.audio_input_device_os_names,
+        &super::audio::enumerate_capture_devices(),
+    );
+    for res in &inputs {
+        let Some((i, device_id)) = usable_device(
+            &app,
+            res,
+            &settings.audio_input_device_names,
+            "input device",
+        ) else {
+            continue;
+        };
         match super::audio::AudioCaptureHandle::start_input(
             Some(device_id.clone()),
             epoch,

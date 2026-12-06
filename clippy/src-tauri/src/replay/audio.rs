@@ -64,6 +64,169 @@ pub fn enumerate_capture_devices() -> Vec<AudioDevice> {
     Vec::new()
 }
 
+/// A saved device selection resolved against the endpoints present now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeviceResolution {
+    /// The saved endpoint ID is present.
+    Present { index: usize, id: String },
+    /// The saved ID is gone but exactly one present device carries the saved
+    /// Windows name — the same device under a new endpoint ID.
+    Remapped {
+        index: usize,
+        from: String,
+        to: String,
+    },
+    /// The name points at a device that's already being captured (its own
+    /// saved entry, or an earlier remap). Skipped so it isn't recorded twice.
+    Duplicate {
+        index: usize,
+        id: String,
+        of: String,
+    },
+    /// Not connected: no such ID, and no unambiguous name match.
+    Missing { index: usize, id: String },
+}
+
+/// Resolve saved device IDs (with their saved Windows names, parallel by
+/// index, "" when unknown) against the devices present now.
+///
+/// Endpoint IDs aren't stable across driver reinstalls — reinstalling
+/// SteelSeries GG recreated every Sonar virtual device under a new ID, and
+/// each saved selection then failed with "Element not found" on every worker
+/// spawn. Exact ID matches claim their devices first, so a remap can never
+/// steal a device another entry selected directly; a name shared by several
+/// present devices is ambiguous and treated as missing.
+pub fn resolve_saved_devices(
+    ids: &[String],
+    os_names: &[String],
+    present: &[AudioDevice],
+) -> Vec<DeviceResolution> {
+    use std::collections::HashSet;
+    let present_ids: HashSet<&str> = present.iter().map(|d| d.id.as_str()).collect();
+    let mut taken: HashSet<String> = ids
+        .iter()
+        .filter(|id| present_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
+    ids.iter()
+        .enumerate()
+        .map(|(index, id)| {
+            if present_ids.contains(id.as_str()) {
+                return DeviceResolution::Present {
+                    index,
+                    id: id.clone(),
+                };
+            }
+            let name = os_names.get(index).map(String::as_str).unwrap_or("");
+            let mut matches = present
+                .iter()
+                .filter(|d| !name.is_empty() && d.name == name);
+            match (matches.next(), matches.next()) {
+                (Some(d), None) if taken.insert(d.id.clone()) => DeviceResolution::Remapped {
+                    index,
+                    from: id.clone(),
+                    to: d.id.clone(),
+                },
+                (Some(d), None) => DeviceResolution::Duplicate {
+                    index,
+                    id: id.clone(),
+                    of: d.id.clone(),
+                },
+                _ => DeviceResolution::Missing {
+                    index,
+                    id: id.clone(),
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    fn dev(id: &str, name: &str) -> AudioDevice {
+        AudioDevice {
+            id: id.into(),
+            name: name.into(),
+            is_default: false,
+            kind: EndpointKind::Render,
+        }
+    }
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn present_ids_resolve_directly() {
+        let r = resolve_saved_devices(&s(&["a"]), &s(&[""]), &[dev("a", "Chat")]);
+        assert_eq!(
+            r,
+            vec![DeviceResolution::Present {
+                index: 0,
+                id: "a".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_id_remaps_by_windows_name() {
+        // GG reinstall: Sonar Chat came back under a new endpoint ID.
+        let r = resolve_saved_devices(
+            &s(&["old"]),
+            &s(&["SteelSeries Sonar - Chat"]),
+            &[dev("new", "SteelSeries Sonar - Chat")],
+        );
+        assert_eq!(
+            r,
+            vec![DeviceResolution::Remapped {
+                index: 0,
+                from: "old".into(),
+                to: "new".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn remap_never_steals_a_directly_selected_device() {
+        // The user already re-selected "new"; the stale "old" entry with the
+        // same name must not capture it a second time.
+        let r = resolve_saved_devices(
+            &s(&["old", "new"]),
+            &s(&["Sonar - Chat", "Sonar - Chat"]),
+            &[dev("new", "Sonar - Chat")],
+        );
+        assert_eq!(
+            r[0],
+            DeviceResolution::Duplicate {
+                index: 0,
+                id: "old".into(),
+                of: "new".into()
+            }
+        );
+        assert!(matches!(r[1], DeviceResolution::Present { index: 1, .. }));
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_names_are_missing() {
+        let present = [dev("x", "Speakers"), dev("y", "Speakers")];
+        let r = resolve_saved_devices(&s(&["gone", "gone2"]), &s(&["", "Speakers"]), &present);
+        assert!(matches!(r[0], DeviceResolution::Missing { index: 0, .. }));
+        assert!(matches!(r[1], DeviceResolution::Missing { index: 1, .. }));
+    }
+
+    #[test]
+    fn two_stale_entries_with_one_device_remap_once() {
+        let r = resolve_saved_devices(
+            &s(&["old1", "old2"]),
+            &s(&["Mic", "Mic"]),
+            &[dev("new", "Mic")],
+        );
+        assert!(matches!(r[0], DeviceResolution::Remapped { .. }));
+        assert!(matches!(r[1], DeviceResolution::Duplicate { .. }));
+    }
+}
+
 #[cfg(windows)]
 pub use windows_impl::AudioCaptureHandle;
 

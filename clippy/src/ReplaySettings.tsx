@@ -1,11 +1,12 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { useReplayStatus, isReplayRunning } from "./useReplayState";
 import { logErr } from "./logErr";
 import { Accordion } from "./settings/accordion";
-import { AudioDeviceGroups } from "./settings/audio-device-groups";
+import { AudioDeviceGroups, MissingDevices } from "./settings/audio-device-groups";
+import { reconcileDevices } from "./settings/device-reconcile";
 import { GamesTrackedList } from "./settings/games-tracked-list";
 import { ResourceImpact } from "./settings/resource-impact";
 import { resolvedAutoEncoder } from "./settings/encoder-name";
@@ -77,6 +78,11 @@ function ReplaySettingsImpl() {
   );
   const [inputNames, setInputNames] = useState<Record<string, string>>(
     () => lsMap(LS.inputNames)
+  );
+  // Windows' name per selected device ID — how a selection is re-found after
+  // its endpoint ID changes (see reconcileDevices).
+  const [deviceOsNames, setDeviceOsNames] = useState<Record<string, string>>(
+    () => lsMap(LS.deviceOsNames)
   );
   const [useProcessLoopback, setUseProcessLoopback] = useState<boolean>(
     () => lsBool(LS.processLoopback, true)
@@ -236,12 +242,36 @@ function ReplaySettingsImpl() {
         }
       })
       .catch(() => {});
-    invoke<AudioDevice[]>("replay_list_audio_devices")
-      .then((d) => alive && setAudioDevices(d))
-      .catch(() => {});
-    invoke<AudioDevice[]>("replay_list_input_devices")
-      .then((d) => alive && setInputDevices(d))
-      .catch(() => {});
+    // Both device lists, then reconcile the saved selections against them:
+    // endpoint IDs change when virtual-device drivers reinstall.
+    Promise.all([
+      invoke<AudioDevice[]>("replay_list_audio_devices").catch(() => [] as AudioDevice[]),
+      invoke<AudioDevice[]>("replay_list_input_devices").catch(() => [] as AudioDevice[]),
+    ]).then(([outs, ins]) => {
+      if (!alive) return;
+      setAudioDevices(outs);
+      setInputDevices(ins);
+      // An empty list means enumeration failed — reconciling against it
+      // would flag every selection missing.
+      let os = lsMap(LS.deviceOsNames);
+      if (outs.length > 0) {
+        const r = reconcileDevices(lsArr(LS.audioIds), outs, lsMap(LS.audioNames), os);
+        os = r.osNames;
+        if (r.changed) {
+          setSelectedAudioIds(new Set(r.selected));
+          setAudioNames(r.customNames);
+        }
+      }
+      if (ins.length > 0) {
+        const r = reconcileDevices(lsArr(LS.inputIds), ins, lsMap(LS.inputNames), os);
+        os = r.osNames;
+        if (r.changed) {
+          setSelectedInputIds(new Set(r.selected));
+          setInputNames(r.customNames);
+        }
+      }
+      setDeviceOsNames(os);
+    });
     return () => {
       alive = false;
     };
@@ -285,6 +315,9 @@ function ReplaySettingsImpl() {
   useEffect(() => {
     localStorage.setItem(LS.inputNames, JSON.stringify(inputNames));
   }, [inputNames]);
+  useEffect(() => {
+    localStorage.setItem(LS.deviceOsNames, JSON.stringify(deviceOsNames));
+  }, [deviceOsNames]);
   useEffect(() => {
     localStorage.setItem(LS.processLoopback, String(useProcessLoopback));
   }, [useProcessLoopback]);
@@ -390,6 +423,40 @@ function ReplaySettingsImpl() {
     },
     [refreshGames]
   );
+
+  // Record the Windows name of every selected, connected device as soon as
+  // it's selected, so a later ID change can be recovered even if Settings
+  // is never reopened (the worker re-finds it by this name at replay start).
+  useEffect(() => {
+    setDeviceOsNames((prev) => {
+      let next = prev;
+      for (const d of [...audioDevices, ...inputDevices]) {
+        const selected = selectedAudioIds.has(d.id) || selectedInputIds.has(d.id);
+        if (selected && prev[d.id] !== d.name) {
+          if (next === prev) next = { ...prev };
+          next[d.id] = d.name;
+        }
+      }
+      return next;
+    });
+  }, [audioDevices, inputDevices, selectedAudioIds, selectedInputIds]);
+
+  const missingAudio = useMemo(
+    () =>
+      audioDevices.length === 0
+        ? []
+        : [...selectedAudioIds].filter((id) => !audioDevices.some((d) => d.id === id)),
+    [audioDevices, selectedAudioIds]
+  );
+  const missingInput = useMemo(
+    () =>
+      inputDevices.length === 0
+        ? []
+        : [...selectedInputIds].filter((id) => !inputDevices.some((d) => d.id === id)),
+    [inputDevices, selectedInputIds]
+  );
+  const missingLabel = (names: Record<string, string>) => (id: string) =>
+    names[id] || deviceOsNames[id] || "Unknown device";
 
   // ----- audio helpers -----
   const toggleAudioDevice = useCallback((id: string) => {
@@ -731,6 +798,12 @@ function ReplaySettingsImpl() {
             onRename={setAudioName}
           />
         )}
+        <MissingDevices
+          ids={missingAudio}
+          label={missingLabel(audioNames)}
+          isRunning={isRunning}
+          onToggle={toggleAudioDevice}
+        />
         {selectedAudioIds.size === 0 && (
           <p className="settings-section-blurb settings-help">
             With no devices selected, the buffer falls back to capturing the default output.
@@ -781,6 +854,12 @@ function ReplaySettingsImpl() {
             </div>
           </div>
         )}
+        <MissingDevices
+          ids={missingInput}
+          label={missingLabel(inputNames)}
+          isRunning={isRunning}
+          onToggle={toggleInputDevice}
+        />
       </Accordion>
 
       <div>

@@ -9,6 +9,7 @@ export const LS = {
   audioNames: "clippy-replay-audio-device-names", // map: deviceId → custom name
   inputIds: "clippy-replay-input-device-ids",
   inputNames: "clippy-replay-input-device-names", // map: deviceId → custom name
+  deviceOsNames: "clippy-replay-device-os-names", // map: deviceId → Windows device name
   processLoopback: "clippy-replay-process-loopback",
   audioOpen: "clippy-replay-audio-section-open",
   gamesOpen: "clippy-replay-games-section-open",
@@ -136,6 +137,11 @@ export function getReplayStartArgs(): Record<string, unknown> {
   const audioInputDeviceIds = lsArr(LS.inputIds);
   const audioInputNamesMap = lsMap(LS.inputNames);
   const audioInputDeviceNames = audioInputDeviceIds.map((id) => audioInputNamesMap[id] ?? "");
+  // Windows' own device names, parallel to the ID lists ("" = unknown), so a
+  // worker can re-find a device whose endpoint ID changed (driver reinstall).
+  const osNames = lsMap(LS.deviceOsNames);
+  const audioDeviceOsNames = audioDeviceIds.map((id) => osNames[id] ?? "");
+  const audioInputDeviceOsNames = audioInputDeviceIds.map((id) => osNames[id] ?? "");
   const useProcessLoopback = lsBool(LS.processLoopback, true);
   const bitrateKbps = lsNum(LS.bitrate, 25_000);
   const encoderPreference = (localStorage.getItem(LS.encoderPref) as EncoderPref) ?? "auto";
@@ -160,6 +166,8 @@ export function getReplayStartArgs(): Record<string, unknown> {
     audioDeviceNames,
     audioInputDeviceIds,
     audioInputDeviceNames,
+    audioDeviceOsNames,
+    audioInputDeviceOsNames,
     useProcessLoopback,
     // fps retired from the frontend — backend defaults to 60.
     bitrateKbps,

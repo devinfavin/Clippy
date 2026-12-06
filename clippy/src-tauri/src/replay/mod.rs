@@ -76,6 +76,14 @@ pub struct ReplaySettings {
     /// "" sentinel rules as `audio_device_names`.
     #[serde(default)]
     pub audio_input_device_names: Vec<String>,
+    /// Windows' own name for each `audio_device_ids` entry, parallel by index
+    /// ("" when unknown). Lets a worker re-find a device whose endpoint ID
+    /// changed (see `audio::resolve_saved_devices`).
+    #[serde(default)]
+    pub audio_device_os_names: Vec<String>,
+    /// Same as `audio_device_os_names`, for `audio_input_device_ids`.
+    #[serde(default)]
+    pub audio_input_device_os_names: Vec<String>,
     pub video_bitrate_kbps: u32,
     /// Try Process Loopback (Win11 22H2+) for the focused window so the
     /// saved file has only the game's own audio. Falls back silently to
@@ -104,6 +112,8 @@ impl Default for ReplaySettings {
             audio_device_names: Vec::new(),
             audio_input_device_ids: Vec::new(),
             audio_input_device_names: Vec::new(),
+            audio_device_os_names: Vec::new(),
+            audio_input_device_os_names: Vec::new(),
             video_bitrate_kbps: 25_000,
             use_process_loopback: true,
             fps: 60,

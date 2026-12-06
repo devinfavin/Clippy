@@ -40,6 +40,46 @@ const GROUP_META: Record<DeviceGroup, { label: string; hint: string }> = {
   virtual:  { label: "Virtual devices", hint: "Sonar, Voicemeeter, OBS Virtual Audio, and similar routers." },
 };
 
+/**
+ * Selected devices Windows no longer reports. Listed (ticked) so they can be
+ * unticked — the regular lists only show connected devices, so otherwise a
+ * vanished selection stays selected invisibly and fails on every replay start.
+ */
+export function MissingDevices(props: {
+  ids: string[];
+  label: (id: string) => string;
+  isRunning: boolean;
+  onToggle: (id: string) => void;
+}) {
+  if (props.ids.length === 0) return null;
+  return (
+    <div className="settings-audio-groups">
+      <div className="settings-audio-group is-open">
+        <div className="settings-audio-group-body">
+          <p className="settings-audio-group-hint">
+            Not connected — selected earlier, but Windows doesn't report these now. Untick to remove.
+          </p>
+          {props.ids.map((id) => (
+            <div key={id} className="settings-audio-row">
+              <label className="settings-checkbox">
+                <input
+                  type="checkbox"
+                  checked
+                  onChange={() => props.onToggle(id)}
+                  disabled={props.isRunning}
+                />
+                <span className="settings-audio-system" title={id}>
+                  {props.label(id)}
+                </span>
+              </label>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function AudioDeviceGroups(props: {
   devices: AudioDevice[];
   selectedIds: Set<string>;
