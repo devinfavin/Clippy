@@ -21,13 +21,15 @@ const STATE_TEXT = {
 } as const;
 
 /** Sonar-style routing list: one row per app with a channel picker. Lists
- *  apps holding an audio session plus any the user routed by hand. */
+ *  apps holding an audio session plus any the user routed by hand. Tracked
+ *  games show Game, locked. */
 export function AppChannelList(props: {
   apps: AudioApp[];
   routes: Routes;
+  tracked: ReadonlySet<string>;
   onRoute: (exe: string, route: Route) => void;
 }) {
-  const rows = listedApps(props.apps, props.routes);
+  const rows = listedApps(props.apps, props.routes, props.tracked);
   if (rows.length === 0) {
     return (
       <p className="settings-section-blurb">
@@ -41,14 +43,18 @@ export function AppChannelList(props: {
         <SettingsRow
           key={a.exe}
           title={appLabel(a.exe)}
-          subtitle={`${a.exe} · ${STATE_TEXT[a.state]}`}
+          subtitle={
+            `${a.exe} · ${STATE_TEXT[a.state]}` +
+            (a.tracked ? " · tracked game, recorded as the game track" : "")
+          }
         >
           <SelectField
-            value={routeOf(a.exe, props.routes)}
+            value={routeOf(a.exe, props.routes, props.tracked)}
             onChange={(r) => props.onRoute(a.exe, r)}
             options={OPTIONS}
             width={130}
             ariaLabel={`Channel for ${appLabel(a.exe)}`}
+            disabled={a.tracked}
           />
         </SettingsRow>
       ))}

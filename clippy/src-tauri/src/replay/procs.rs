@@ -86,6 +86,20 @@ pub fn descends_from(pid: u32, ancestor: u32, parent_of: &HashMap<u32, u32>) -> 
     false
 }
 
+/// `roots` minus any whose process tree overlaps `pid`'s, which a capture
+/// of `pid` already covers: a root inside the game's tree, or a launcher
+/// the game runs under (its tree would record the game a second time).
+pub fn outside_tree_of(
+    roots: Vec<(u32, String)>,
+    pid: u32,
+    parent_of: &HashMap<u32, u32>,
+) -> Vec<(u32, String)> {
+    roots
+        .into_iter()
+        .filter(|(r, _)| !descends_from(pid, *r, parent_of) && !descends_from(*r, pid, parent_of))
+        .collect()
+}
+
 /// An app with an audio session on some output device — a candidate for
 /// routing to a channel.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -212,6 +226,22 @@ mod tests {
         assert!(descends_from(1, 1, &parent_of));
         assert!(!descends_from(4, 2, &parent_of));
         assert!(!descends_from(7, 1, &parent_of)); // reused-PID cycle
+    }
+
+    #[test]
+    fn roots_overlapping_the_game_tree_are_dropped() {
+        // battle.net (40) launched wow (50), which runs a helper (51);
+        // discord (60) is unrelated.
+        let parent_of: HashMap<u32, u32> = [(40, 1), (50, 40), (51, 50), (60, 1)].into();
+        let roots = vec![
+            (40, "battle.net.exe".to_string()),
+            (51, "helper.exe".to_string()),
+            (60, "discord.exe".to_string()),
+        ];
+        assert_eq!(
+            outside_tree_of(roots, 50, &parent_of),
+            vec![(60, "discord.exe".to_string())]
+        );
     }
 
     #[test]

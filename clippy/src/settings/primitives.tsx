@@ -125,6 +125,7 @@ export function SelectField<V extends string | number>(props: {
   options: ReadonlyArray<{ value: V; label: string } | V>;
   width?: number;
   ariaLabel?: string;
+  disabled?: boolean;
 }) {
   const opts = props.options.map((o) =>
     typeof o === "object" && o !== null && "value" in o ? o : { value: o as V, label: String(o) }
@@ -141,6 +142,7 @@ export function SelectField<V extends string | number>(props: {
           props.onChange(match ? match.value : (raw as V));
         }}
         aria-label={props.ariaLabel}
+        disabled={props.disabled}
       >
         {opts.map((o) => (
           <option key={String(o.value)} value={String(o.value)}>{o.label}</option>

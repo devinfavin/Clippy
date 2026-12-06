@@ -15,6 +15,10 @@
 //! the asking worker's epoch. Reassigning apps takes effect live (like
 //! dragging an app between Sonar channels) without losing the channel's ring.
 //!
+//! The Game channel is the exception: each game worker runs its own
+//! ([`ChannelCapture::start_game`]) because its track belongs to that game —
+//! the game's process tree, pinned, plus the apps routed to Game.
+//!
 //! Windows-only: process loopback is Windows 11 22H2+.
 
 #![cfg(windows)]
@@ -28,7 +32,7 @@ use std::time::{Duration, Instant};
 use super::aac::AacEncoder;
 use super::audio::{AudioCaptureHandle, AudioCodec, AudioFormat, AudioPacket, PcmChunk};
 use super::mixbus::{pcm16, MixBus};
-use super::ChannelSpec;
+use super::{ChannelSpec, GAME_CHANNEL};
 
 /// Mixed audio is released this far behind real time, so packets from a
 /// slower source still land in place.
@@ -46,6 +50,16 @@ enum ChannelCmd {
     Stop,
 }
 
+/// What a channel records besides the apps routed to it.
+struct Extras {
+    /// A process captured for the channel's whole life (the game).
+    pinned: Option<u32>,
+    /// Apps recorded no matter how routing changes (monitor mode's games).
+    base_exes: Vec<String>,
+    /// Hand back an empty snapshot when nothing audible was recorded.
+    drop_silent: bool,
+}
+
 pub struct ChannelCapture {
     name: String,
     format: AudioFormat,
@@ -55,8 +69,43 @@ pub struct ChannelCapture {
 }
 
 impl ChannelCapture {
+    /// An app channel ("Chat", "Media", …).
     pub fn start(
         spec: ChannelSpec,
+        duration_secs: u32,
+        app: Option<tauri::AppHandle>,
+    ) -> Result<Self, String> {
+        let extras = Extras {
+            pinned: None,
+            base_exes: Vec::new(),
+            drop_silent: true,
+        };
+        Self::spawn(spec, extras, duration_secs, app)
+    }
+
+    /// A game worker's Game track: `pinned` (the game's process, captured
+    /// from the start — failing to attach it fails the call), the apps in
+    /// `base_exes`, and `exes` routed to Game. With a pinned game the track
+    /// is kept even when silent, as a game track always was.
+    pub fn start_game(
+        name: String,
+        pinned: Option<u32>,
+        base_exes: Vec<String>,
+        exes: Vec<String>,
+        duration_secs: u32,
+        app: Option<tauri::AppHandle>,
+    ) -> Result<Self, String> {
+        let extras = Extras {
+            pinned,
+            base_exes,
+            drop_silent: pinned.is_none(),
+        };
+        Self::spawn(ChannelSpec { name, exes }, extras, duration_secs, app)
+    }
+
+    fn spawn(
+        spec: ChannelSpec,
+        extras: Extras,
         duration_secs: u32,
         app: Option<tauri::AppHandle>,
     ) -> Result<Self, String> {
@@ -66,7 +115,7 @@ impl ChannelCapture {
         let name = spec.name.clone();
         let join = thread::Builder::new()
             .name(format!("clippy-channel-{}", spec.name))
-            .spawn(move || run_channel(spec, epoch, duration_secs, app, cmd_rx, init_tx))
+            .spawn(move || run_channel(spec, extras, epoch, duration_secs, app, cmd_rx, init_tx))
             .map_err(|e| format!("spawn channel thread: {e}"))?;
         let format = init_rx
             .recv()
@@ -94,8 +143,8 @@ impl ChannelCapture {
     }
 
     /// The channel's ring — AAC frames for the last `duration_secs` — with
-    /// PTS rebased onto `epoch` (the asking worker's clock). Empty when
-    /// nothing audible was recorded in that span.
+    /// PTS rebased onto `epoch` (the asking worker's clock). An app channel
+    /// comes back empty when nothing audible was recorded in that span.
     pub fn snapshot(&self, epoch: Instant) -> Result<Vec<AudioPacket>, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
@@ -150,9 +199,12 @@ impl ChannelSet {
 
     /// Bring the running channels in line with `specs`: reassign apps on
     /// channels that stay, start new ones, stop ones that were removed or
-    /// have no apps left.
+    /// have no apps left. Game is left to the workers.
     pub fn apply(&mut self, specs: &[ChannelSpec]) {
-        let wanted: Vec<&ChannelSpec> = specs.iter().filter(|s| !s.exes.is_empty()).collect();
+        let wanted: Vec<&ChannelSpec> = specs
+            .iter()
+            .filter(|s| !s.exes.is_empty() && s.name != GAME_CHANNEL)
+            .collect();
         self.running
             .retain(|c| wanted.iter().any(|s| s.name == c.name()));
         for spec in wanted {
@@ -188,6 +240,7 @@ impl ChannelSet {
 
 fn run_channel(
     spec: ChannelSpec,
+    extras: Extras,
     epoch: Instant,
     duration_secs: u32,
     app: Option<tauri::AppHandle>,
@@ -210,10 +263,29 @@ fn run_channel(
             let silent = AacEncoder::silent_frame(RATE, CHANNELS)?;
             Ok((enc, silent))
         });
+    let (pcm_tx, pcm_rx) = mpsc::channel::<PcmChunk>();
+    let mut sources: HashMap<u32, AudioCaptureHandle> = HashMap::new();
+    let setup = setup.and_then(|(enc, silent)| {
+        if let Some(pid) = extras.pinned {
+            let h =
+                AudioCaptureHandle::start_process_sink(pid, epoch, app.clone(), pcm_tx.clone())?;
+            let f = h.format();
+            if (f.sample_rate, f.channels, f.bits_per_sample) != (RATE, CHANNELS, 16) {
+                return Err(format!(
+                    "game pid {pid} delivers {} Hz {} ch, the mix needs 48 kHz stereo",
+                    f.sample_rate, f.channels
+                ));
+            }
+            sources.insert(pid, h);
+        }
+        Ok((enc, silent))
+    });
     let (mut enc, silent) = match setup {
         Ok(t) => t,
         Err(e) => {
             let _ = init_tx.send(Err(e));
+            drop(sources);
+            mf_shutdown();
             if co.is_ok() {
                 unsafe { CoUninitialize() };
             }
@@ -230,10 +302,14 @@ fn run_channel(
         },
     }));
 
-    let lower = |v: &[String]| -> HashSet<String> { v.iter().map(|e| e.to_lowercase()).collect() };
-    let mut exes = lower(&spec.exes);
-    let (pcm_tx, pcm_rx) = mpsc::channel::<PcmChunk>();
-    let mut sources: HashMap<u32, AudioCaptureHandle> = HashMap::new();
+    let base: HashSet<String> = extras.base_exes.iter().map(|e| e.to_lowercase()).collect();
+    let with_base = |v: &[String]| -> HashSet<String> {
+        v.iter()
+            .map(|e| e.to_lowercase())
+            .chain(base.iter().cloned())
+            .collect()
+    };
+    let mut exes = with_base(&spec.exes);
     let mut refused: HashSet<u32> = HashSet::new();
     let mut bus = MixBus::new(RATE, CHANNELS);
     let mut ring: VecDeque<AudioPacket> = VecDeque::new();
@@ -252,7 +328,7 @@ fn run_channel(
                         (Some(s), Some(first)) => s > first.pts,
                         _ => false,
                     };
-                    let packets = if audible {
+                    let packets = if audible || !extras.drop_silent {
                         ring.iter().cloned().collect()
                     } else {
                         Vec::new()
@@ -260,7 +336,7 @@ fn run_channel(
                     let _ = reply.send(packets);
                 }
                 Ok(ChannelCmd::SetExes(v)) => {
-                    exes = lower(&v);
+                    exes = with_base(&v);
                     refused.clear();
                     last_scan = None;
                 }
@@ -272,8 +348,18 @@ fn run_channel(
         // Follow the assigned apps as they start and exit.
         if last_scan.is_none_or(|t| t.elapsed() >= RESCAN) {
             last_scan = Some(Instant::now());
-            let roots = super::procs::tree_roots(&super::procs::list_processes(), &exes);
-            let live: HashSet<u32> = roots.iter().map(|(pid, _)| *pid).collect();
+            let procs = super::procs::list_processes();
+            let mut roots = super::procs::tree_roots(&procs, &exes);
+            if let Some(game) = extras.pinned {
+                let parent_of: HashMap<u32, u32> =
+                    procs.iter().map(|p| (p.pid, p.parent)).collect();
+                roots = super::procs::outside_tree_of(roots, game, &parent_of);
+            }
+            let live: HashSet<u32> = roots
+                .iter()
+                .map(|(pid, _)| *pid)
+                .chain(extras.pinned)
+                .collect();
             sources.retain(|pid, _| {
                 let keep = live.contains(pid);
                 if !keep {

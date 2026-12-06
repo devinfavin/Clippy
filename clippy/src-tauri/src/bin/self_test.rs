@@ -288,6 +288,20 @@ fn main() {
         ),
     );
 
+    // 10c. The Game track as a worker builds it: this process pinned as the
+    //      game, its exe also routed to Game (must not capture it twice).
+    let r = run("game_mix", false, pretty, check_game_mix);
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 9b. Capture format per device: every endpoint should deliver the
     //     48 kHz stereo 16-bit the replay ring and AAC encoder expect.
     //     Optional — an endpoint that refuses conversion still records in
@@ -1464,6 +1478,56 @@ fn check_app_channel() -> Result<String, String> {
         f.sample_rate,
         f.channels,
         tone_secs * 1e3
+    ))
+}
+
+#[cfg(windows)]
+fn check_game_mix() -> Result<String, String> {
+    use clippy_lib::replay::channels::ChannelCapture;
+
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .ok_or("can't name this executable")?;
+    let worker_epoch = Instant::now();
+    let mix = ChannelCapture::start_game(
+        "Self-test (game audio)".into(),
+        Some(std::process::id()),
+        Vec::new(),
+        vec![exe.clone()],
+        30,
+        None,
+    )?;
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    // A pinned game's track is kept while silent.
+    let quiet = mix.snapshot(worker_epoch)?;
+    if quiet.is_empty() {
+        return Err("game track came back empty while the game was silent".into());
+    }
+    let tone = ToneOut::start(440.0, 0.01)?;
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    drop(tone);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let pk = mix.snapshot(worker_epoch)?;
+    let frame = 1024 * 10_000_000 / 48_000;
+    let gaps = pk
+        .windows(2)
+        .filter(|w| (w[1].pts - w[0].pts - frame).abs() > 50)
+        .count();
+    if gaps > 0 {
+        return Err(format!("{gaps} discontinuities in {} frames", pk.len()));
+    }
+    let span = (pk[pk.len() - 1].pts - pk[0].pts) as f64 / 1e7;
+    if span < 1.6 {
+        return Err(format!(
+            "track spans {span:.2} s, expected silence + 1 s of tone"
+        ));
+    }
+    Ok(format!(
+        "pinned pid {} + {exe} routed to Game: {} frames before the tone, {} after · {span:.2} s continuous",
+        std::process::id(),
+        quiet.len(),
+        pk.len()
     ))
 }
 

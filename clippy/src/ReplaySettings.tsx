@@ -7,7 +7,15 @@ import { logErr } from "./logErr";
 import { Accordion } from "./settings/accordion";
 import { AudioDeviceGroups, MissingDevices } from "./settings/audio-device-groups";
 import { AppChannelList } from "./settings/app-channel-list";
-import { channelSpecs, setRoute, type AudioApp, type Route, type Routes } from "./settings/app-channels";
+import {
+  channelSpecs,
+  exeName,
+  setRoute,
+  withoutTracked,
+  type AudioApp,
+  type Route,
+  type Routes,
+} from "./settings/app-channels";
 import { reconcileDevices } from "./settings/device-reconcile";
 import { GamesTrackedList } from "./settings/games-tracked-list";
 import { ResourceImpact } from "./settings/resource-impact";
@@ -530,18 +538,25 @@ function ReplaySettingsImpl() {
     return () => window.clearTimeout(t);
   }, [audioNames, inputNames]);
 
+  // Tracked games are always on Game; drop any older override on them so
+  // the persisted routes (which auto-start reads) agree with the list.
+  const trackedExes = useMemo(() => new Set(games.map(exeName)), [games]);
+  useEffect(() => {
+    setAppRoutes((prev) => withoutTracked(prev, trackedExes));
+  }, [trackedExes]);
+
   // App routing applies live, like moving an app between Sonar channels:
   // a running buffer re-routes without restarting (channels keep what
   // they've recorded), and a stopped one picks it up on the next start.
   useEffect(() => {
     const t = window.setTimeout(() => {
-      const channels = appChannelsOn ? channelSpecs(appRoutes) : [];
+      const channels = appChannelsOn ? channelSpecs(appRoutes, trackedExes) : [];
       invoke("replay_set_app_channels", { channels }).catch((e) =>
         logErr("replay_set_app_channels", e)
       );
     }, 300);
     return () => window.clearTimeout(t);
-  }, [appChannelsOn, appRoutes]);
+  }, [appChannelsOn, appRoutes, trackedExes]);
 
   // Apps with audio open, refreshed while the Audio section is visible so
   // a newly launched app shows up without reopening Settings.
@@ -814,7 +829,7 @@ function ReplaySettingsImpl() {
           const o = selectedAudioIds.size;
           const m = selectedInputIds.size;
           const c = appChannelsOn
-            ? channelSpecs(appRoutes).filter((s) => s.exes.length > 0).length
+            ? channelSpecs(appRoutes, trackedExes).filter((s) => s.exes.length > 0).length
             : 0;
           const parts: string[] = [];
           if (o === 0 && m === 0) parts.push("Default output (no devices selected)");
@@ -839,7 +854,7 @@ function ReplaySettingsImpl() {
 
         <SettingsLabel>App channels</SettingsLabel>
         <p className="settings-section-blurb">
-          Like Sonar's channels: route apps to Chat, Media or Aux, and each channel is saved as its own track — left out of a clip when nothing on it was audible. The focused game always gets its own track. Changes apply immediately, even while the buffer runs.
+          Like Sonar's channels: route apps to Chat, Media or Aux and each is saved as its own track — left out of a clip when nothing on it was audible. Game is the game's own track: tracked games are always on it, and apps you route to Game (a launcher, a game companion app) are mixed in. Changes apply immediately, even while the buffer runs.
         </p>
         <SettingsGroup>
           <SettingsRow title="Record app channels" subtitle="Per-app capture, Win11 22H2+">
@@ -851,7 +866,12 @@ function ReplaySettingsImpl() {
           </SettingsRow>
         </SettingsGroup>
         {appChannelsOn && (
-          <AppChannelList apps={audioApps} routes={appRoutes} onRoute={routeApp} />
+          <AppChannelList
+            apps={audioApps}
+            routes={appRoutes}
+            tracked={trackedExes}
+            onRoute={routeApp}
+          />
         )}
 
         <SettingsLabel>Output devices</SettingsLabel>

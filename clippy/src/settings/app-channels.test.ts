@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { appLabel, channelSpecs, listedApps, routeOf, setRoute } from "./app-channels";
+import {
+  appLabel,
+  channelSpecs,
+  exeName,
+  listedApps,
+  routeOf,
+  setRoute,
+  withoutTracked,
+} from "./app-channels";
+
+const wow = new Set(["wow.exe"]);
 
 describe("routeOf", () => {
   it("falls back to the default route, then to no channel", () => {
@@ -12,16 +22,37 @@ describe("routeOf", () => {
     expect(routeOf("chrome.exe", { "chrome.exe": "Aux" })).toBe("Aux");
     expect(routeOf("discord.exe", { "discord.exe": "none" })).toBe("none");
   });
+
+  it("puts tracked games on Game whatever was chosen", () => {
+    expect(routeOf("Wow.exe", {}, wow)).toBe("Game");
+    expect(routeOf("wow.exe", { "wow.exe": "Media" }, wow)).toBe("Game");
+  });
 });
 
 describe("channelSpecs", () => {
   it("lists every channel with its apps, defaults included", () => {
     const specs = channelSpecs({ "obs64.exe": "Aux", "chrome.exe": "none" });
-    expect(specs.map((s) => s.name)).toEqual(["Chat", "Media", "Aux"]);
-    expect(specs[0].exes).toContain("discord.exe");
-    expect(specs[1].exes).toContain("spotify.exe");
-    expect(specs[1].exes).not.toContain("chrome.exe");
-    expect(specs[2].exes).toEqual(["obs64.exe"]);
+    expect(specs.map((s) => s.name)).toEqual(["Game", "Chat", "Media", "Aux"]);
+    expect(specs[0].exes).toEqual([]);
+    expect(specs[1].exes).toContain("discord.exe");
+    expect(specs[2].exes).toContain("spotify.exe");
+    expect(specs[2].exes).not.toContain("chrome.exe");
+    expect(specs[3].exes).toEqual(["obs64.exe"]);
+  });
+
+  it("sends apps routed to Game but leaves tracked games to the backend", () => {
+    const specs = channelSpecs({ "battle.net.exe": "Game", "wow.exe": "Media" }, wow);
+    expect(specs[0].exes).toEqual(["battle.net.exe"]);
+    expect(specs.flatMap((s) => s.exes)).not.toContain("wow.exe");
+  });
+});
+
+describe("withoutTracked", () => {
+  it("drops overrides on tracked games and keeps identity otherwise", () => {
+    const routes = { "wow.exe": "Media" as const, "obs64.exe": "Aux" as const };
+    expect(withoutTracked(routes, wow)).toEqual({ "obs64.exe": "Aux" });
+    const clean = { "obs64.exe": "Aux" as const };
+    expect(withoutTracked(clean, wow)).toBe(clean);
   });
 });
 
@@ -43,13 +74,21 @@ describe("listedApps", () => {
         { exe: "Spotify.exe", active: true },
         { exe: "discord.exe", active: false },
       ],
-      { "obs64.exe": "Aux", "spotify.exe": "Aux" }
+      { "obs64.exe": "Aux", "spotify.exe": "Aux" },
+      new Set(["spotify.exe"])
     );
     expect(rows).toEqual([
-      { exe: "discord.exe", state: "open" },
-      { exe: "obs64.exe", state: "closed" },
-      { exe: "spotify.exe", state: "playing" },
+      { exe: "discord.exe", state: "open", tracked: false },
+      { exe: "obs64.exe", state: "closed", tracked: false },
+      { exe: "spotify.exe", state: "playing", tracked: true },
     ]);
+  });
+});
+
+describe("exeName", () => {
+  it("takes the lowercased file name of an allowlist path", () => {
+    expect(exeName("c:\\games\\world of warcraft\\_retail_\\Wow.exe")).toBe("wow.exe");
+    expect(exeName("Wow.exe")).toBe("wow.exe");
   });
 });
 

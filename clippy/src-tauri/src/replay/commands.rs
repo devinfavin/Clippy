@@ -381,8 +381,19 @@ pub fn replay_set_app_channels(
 ) -> Result<(), String> {
     *state.app_channels.lock().map_err(|e| e.to_string())? = channels.clone();
     #[cfg(windows)]
-    if let Some(set) = state.channels.lock().map_err(|e| e.to_string())?.as_mut() {
-        set.apply(&channels);
+    {
+        if let Some(set) = state.channels.lock().map_err(|e| e.to_string())?.as_mut() {
+            set.apply(&channels);
+        }
+        let game = super::game_exes(&channels);
+        let mut mixes = state.game_mixes.lock().map_err(|e| e.to_string())?;
+        mixes.retain(|w| match w.upgrade() {
+            Some(mix) => {
+                mix.set_exes(game.clone());
+                true
+            }
+            None => false,
+        });
     }
     Ok(())
 }

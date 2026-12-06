@@ -30,6 +30,15 @@ impl GameAllowlist {
         self.paths.contains(&normalize(exe))
     }
 
+    /// File names of the tracked executables ("wow.exe").
+    pub fn exe_names(&self) -> Vec<String> {
+        self.paths
+            .iter()
+            .filter_map(|p| Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect()
+    }
+
     pub fn entries(&self) -> Vec<String> {
         let mut v: Vec<String> = self.paths.iter().cloned().collect();
         v.sort();

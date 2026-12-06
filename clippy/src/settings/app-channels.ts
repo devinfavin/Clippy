@@ -1,15 +1,18 @@
 /**
- * Sonar-style app channels. Each app routes to Chat, Media or Aux (or no
- * channel); the backend records every app on a channel as that channel's
- * own track in saved replays. Game audio isn't routed here — the focused
- * game is always its own track.
+ * Sonar-style app channels. Each app routes to Game, Chat, Media or Aux (or
+ * no channel); the backend records every app on Chat, Media and Aux as that
+ * channel's own track in saved replays, and mixes apps on Game into the
+ * game's track.
+ *
+ * Tracked games (the replay allowlist) are always on Game — the game being
+ * captured is that track — so they can't be routed elsewhere.
  *
  * Only explicit choices are persisted (exe → route). Anything unset falls
  * back to DEFAULT_ROUTES, so common chat and media apps land in a channel
  * without setup, as they do in Sonar.
  */
 
-export const CHANNELS = ["Chat", "Media", "Aux"] as const;
+export const CHANNELS = ["Game", "Chat", "Media", "Aux"] as const;
 export type Channel = (typeof CHANNELS)[number];
 export type Route = Channel | "none";
 /** Explicit routing choices, keyed by lowercased exe name. */
@@ -89,18 +92,47 @@ const LABELS: Readonly<Record<string, string>> = {
   "musicbee.exe": "MusicBee",
 };
 
-export function routeOf(exe: string, routes: Routes): Route {
+const NO_GAMES: ReadonlySet<string> = new Set();
+
+/** "C:\\Games\\WoW\\Wow.exe" → "wow.exe" — how tracked games (allowlist
+ *  paths) are matched against apps. */
+export function exeName(path: string): string {
+  return (path.split(/[\\/]/).pop() ?? path).toLowerCase();
+}
+
+export function routeOf(
+  exe: string,
+  routes: Routes,
+  tracked: ReadonlySet<string> = NO_GAMES
+): Route {
   const key = exe.toLowerCase();
+  if (tracked.has(key)) return "Game";
   return routes[key] ?? DEFAULT_ROUTES[key] ?? "none";
 }
 
-/** Every channel with the apps routed to it (defaults included). */
-export function channelSpecs(routes: Routes): ChannelSpec[] {
-  const exes = [...new Set([...Object.keys(DEFAULT_ROUTES), ...Object.keys(routes)])].sort();
+/** Every channel with the apps routed to it (defaults included). Tracked
+ *  games are left out: the backend records them as the game track itself. */
+export function channelSpecs(
+  routes: Routes,
+  tracked: ReadonlySet<string> = NO_GAMES
+): ChannelSpec[] {
+  const exes = [...new Set([...Object.keys(DEFAULT_ROUTES), ...Object.keys(routes)])]
+    .filter((e) => !tracked.has(e))
+    .sort();
   return CHANNELS.map((name) => ({
     name,
     exes: exes.filter((e) => routeOf(e, routes) === name),
   }));
+}
+
+/** `routes` without overrides on apps that became tracked games (those are
+ *  always on Game). Returns `routes` itself when nothing changes. */
+export function withoutTracked(routes: Routes, tracked: ReadonlySet<string>): Routes {
+  const stale = Object.keys(routes).filter((e) => tracked.has(e));
+  if (stale.length === 0) return routes;
+  const next = { ...routes };
+  for (const e of stale) delete next[e];
+  return next;
 }
 
 /** Record a choice. Choosing an app's default drops the explicit entry, so
@@ -124,19 +156,25 @@ export function appLabel(exe: string): string {
 export interface ListedApp {
   exe: string;
   state: "playing" | "open" | "closed";
+  /** A tracked game — always on Game. */
+  tracked: boolean;
 }
 
 /** Rows for the routing list: every app holding an audio session now, plus
  *  apps the user routed explicitly that aren't running (so their routing
  *  stays visible and editable). Sorted by label. */
-export function listedApps(running: AudioApp[], routes: Routes): ListedApp[] {
+export function listedApps(
+  running: AudioApp[],
+  routes: Routes,
+  tracked: ReadonlySet<string> = NO_GAMES
+): ListedApp[] {
   const rows = new Map<string, ListedApp>();
   for (const a of running) {
     const exe = a.exe.toLowerCase();
-    rows.set(exe, { exe, state: a.active ? "playing" : "open" });
+    rows.set(exe, { exe, state: a.active ? "playing" : "open", tracked: tracked.has(exe) });
   }
   for (const exe of Object.keys(routes)) {
-    if (!rows.has(exe)) rows.set(exe, { exe, state: "closed" });
+    if (!rows.has(exe)) rows.set(exe, { exe, state: "closed", tracked: tracked.has(exe) });
   }
   return [...rows.values()].sort((a, b) => appLabel(a.exe).localeCompare(appLabel(b.exe)));
 }

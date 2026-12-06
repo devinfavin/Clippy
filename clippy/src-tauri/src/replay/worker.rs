@@ -664,39 +664,101 @@ fn run_worker(
     // device_id, falling back to the spawn-time name when no map entry.
     let mut audio_handles: Vec<(super::audio::AudioCaptureHandle, String, String)> = Vec::new();
 
-    if settings.use_process_loopback {
-        if let CaptureTarget::Window(hwnd_val) = target {
+    // The Game track: the game's own process tree (per-window mode) mixed
+    // with the apps routed to the Game channel (see `channels`). Monitor
+    // mode has no single game, so every running tracked game stands in.
+    let game_pid = match target {
+        CaptureTarget::Window(hwnd_val) if settings.use_process_loopback => {
             let pid = unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
                 let mut p: u32 = 0;
                 GetWindowThreadProcessId(HWND(hwnd_val as *mut _), Some(&mut p));
                 p
             };
-            if pid != 0 {
-                match super::audio::AudioCaptureHandle::start_for_process(
-                    pid,
-                    epoch,
-                    settings.duration_secs,
-                    Some(app.clone()),
-                ) {
-                    Ok(h) => {
-                        let label = if title.trim().is_empty() {
-                            "Game audio".to_string()
-                        } else {
-                            format!("{title} (game audio)")
-                        };
+            (pid != 0).then_some(pid)
+        }
+        _ => None,
+    };
+    let game_label = if title.trim().is_empty() {
+        "Game audio".to_string()
+    } else {
+        format!("{title} (game audio)")
+    };
+    let (routed_to_game, tracked_games) = {
+        use tauri::Manager;
+        match app.try_state::<super::ReplayState>() {
+            Some(rs) => (
+                rs.app_channels
+                    .lock()
+                    .map(|g| super::game_exes(&g))
+                    .unwrap_or_default(),
+                match target {
+                    CaptureTarget::Monitor(_) => rs
+                        .allowlist
+                        .lock()
+                        .map(|g| g.exe_names())
+                        .unwrap_or_default(),
+                    CaptureTarget::Window(_) => Vec::new(),
+                },
+            ),
+            None => (Vec::new(), Vec::new()),
+        }
+    };
+    let mut game_mix: Option<Arc<super::channels::ChannelCapture>> = None;
+    if game_pid.is_some() || !routed_to_game.is_empty() || !tracked_games.is_empty() {
+        match super::channels::ChannelCapture::start_game(
+            game_label.clone(),
+            game_pid,
+            tracked_games,
+            routed_to_game.clone(),
+            settings.duration_secs,
+            Some(app.clone()),
+        ) {
+            Ok(mix) => {
+                let mix = Arc::new(mix);
+                use tauri::Manager;
+                if let Some(rs) = app.try_state::<super::ReplayState>() {
+                    if let Ok(mut g) = rs.game_mixes.lock() {
+                        g.push(Arc::downgrade(&mix));
+                    }
+                }
+                crate::diag(
+                    &app,
+                    format!(
+                        "[replay] audio[game]: \"{}\" · game pid {} + {} app(s) routed to Game",
+                        super::save::truncate_for_metadata(&game_label, 64),
+                        game_pid.map_or("none".to_string(), |p| p.to_string()),
+                        routed_to_game.len()
+                    ),
+                );
+                game_mix = Some(mix);
+            }
+            Err(e) => {
+                crate::diag(&app, format!("[replay] audio: game mix init FAILED: {e}"));
+                // Record the game on its own, as before the Game channel.
+                if let Some(pid) = game_pid {
+                    match super::audio::AudioCaptureHandle::start_for_process(
+                        pid,
+                        epoch,
+                        settings.duration_secs,
+                        Some(app.clone()),
+                    ) {
                         // No device id for the process-loopback stream — it's
                         // synthesised from the game PID, not a WASAPI endpoint.
-                        audio_handles.push((h, label, String::new()));
+                        Ok(h) => audio_handles.push((h, game_label.clone(), String::new())),
+                        Err(e) => crate::diag(
+                            &app,
+                            format!(
+                                "[replay] audio: process-loopback init FAILED for pid {pid}: {e}"
+                            ),
+                        ),
                     }
-                    Err(e) => crate::diag(
-                        &app,
-                        format!("[replay] audio: process-loopback init FAILED for pid {pid}: {e}"),
-                    ),
                 }
             }
         }
     }
+    // Whether the game itself is being recorded (by the mix or on its own).
+    let game_recorded = game_pid.is_some() && (game_mix.is_some() || !audio_handles.is_empty());
 
     // Saved selections are resolved against what's connected now: endpoint
     // IDs change when virtual-device drivers reinstall, so a missing ID is
@@ -800,7 +862,7 @@ fn run_worker(
         }
     }
 
-    if audio_handles.is_empty() {
+    if audio_handles.is_empty() && !game_recorded {
         match super::audio::AudioCaptureHandle::start(
             None,
             epoch,
@@ -822,7 +884,7 @@ fn run_worker(
         &app,
         format!(
             "[replay] audio: {} track(s) initialised (process_loopback_requested={})",
-            audio_handles.len(),
+            audio_handles.len() + game_mix.is_some() as usize,
             settings.use_process_loopback
         ),
     );
@@ -1048,12 +1110,31 @@ fn run_worker(
                     // CFR pacing isn't disturbed.
                     let video: Vec<VideoPacket> = buffer.iter().cloned().collect();
                     let handles_for_thread = Arc::clone(&audio_handles);
+                    let game_for_thread = game_mix.clone();
                     let app_for_snap = app.clone();
                     let _ = thread::Builder::new()
                         .name("clippy-replay-snapshot".into())
                         .spawn(move || {
                             use tauri::Manager;
                             let mut audio_tracks: Vec<AudioTrackSnapshot> = Vec::new();
+                            // Game first: the first track is the default one.
+                            if let Some(mix) = &game_for_thread {
+                                match mix.snapshot(epoch) {
+                                    Ok(packets) if !packets.is_empty() => {
+                                        audio_tracks.push(AudioTrackSnapshot {
+                                            format: mix.format().clone(),
+                                            packets,
+                                            name: mix.name().to_string(),
+                                            device_id: String::new(),
+                                        });
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => crate::diag(
+                                        &app_for_snap,
+                                        format!("[replay] game track left out: {e}"),
+                                    ),
+                                }
+                            }
                             for (handle, name, device_id) in handles_for_thread.iter() {
                                 if let Ok(packets) = handle.snapshot() {
                                     audio_tracks.push(AudioTrackSnapshot {

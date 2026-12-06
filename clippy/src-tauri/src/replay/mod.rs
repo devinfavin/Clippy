@@ -159,6 +159,19 @@ pub struct ChannelSpec {
     pub exes: Vec<String>,
 }
 
+/// The channel whose apps join the game's own track rather than getting
+/// one of their own.
+pub const GAME_CHANNEL: &str = "Game";
+
+/// Apps routed to the Game channel.
+pub fn game_exes(specs: &[ChannelSpec]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|s| s.name == GAME_CHANNEL)
+        .flat_map(|s| s.exes.iter().cloned())
+        .collect()
+}
+
 // ---------- managed state ----------
 
 /// Holds the coordinator while a replay session is active. None when stopped.
@@ -178,6 +191,10 @@ pub struct ReplayState {
     /// The running channels while the buffer is on; shared by every worker.
     #[cfg(windows)]
     pub channels: Arc<Mutex<Option<channels::ChannelSet>>>,
+    /// Each live worker's Game mix, so re-routing reaches it. Entries die
+    /// with their worker.
+    #[cfg(windows)]
+    pub game_mixes: Arc<Mutex<Vec<std::sync::Weak<channels::ChannelCapture>>>>,
 }
 
 impl Default for ReplayState {
@@ -195,6 +212,8 @@ impl ReplayState {
             app_channels: Arc::new(Mutex::new(Vec::new())),
             #[cfg(windows)]
             channels: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            game_mixes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
