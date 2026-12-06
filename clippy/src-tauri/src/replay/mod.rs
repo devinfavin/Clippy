@@ -2,6 +2,8 @@ pub mod aac;
 pub mod audio;
 pub mod buffer;
 pub mod capture;
+#[cfg(windows)]
+pub mod channels;
 pub mod commands;
 #[cfg(feature = "poc")]
 pub mod convert;
@@ -11,6 +13,7 @@ pub mod encoder;
 pub mod encoder_probe;
 pub mod focus;
 pub mod games;
+pub mod mixbus;
 pub mod mp4;
 #[cfg(feature = "poc")]
 pub mod poc;
@@ -18,6 +21,7 @@ pub mod poc;
 pub mod priority;
 #[cfg(windows)]
 pub mod process_loopback;
+pub mod procs;
 pub mod save;
 pub mod sysinfo;
 pub mod vproc;
@@ -145,6 +149,16 @@ pub enum ReplayStatus {
     Saving,
 }
 
+/// A Sonar-style audio channel ("Chat", "Media", …) and the apps routed to
+/// it. Saved replays get one track per channel (see `channels`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelSpec {
+    /// Track title in the saved file.
+    pub name: String,
+    /// Executable file names ("discord.exe"); matched case-insensitively.
+    pub exes: Vec<String>,
+}
+
 // ---------- managed state ----------
 
 /// Holds the coordinator while a replay session is active. None when stopped.
@@ -158,6 +172,12 @@ pub struct ReplayState {
     /// session takes effect on the *next* save without needing to restart
     /// the running workers.
     pub audio_names: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// App-channel routing as last set by the frontend — kept while the
+    /// buffer is stopped so the next start picks it up.
+    pub app_channels: Arc<Mutex<Vec<ChannelSpec>>>,
+    /// The running channels while the buffer is on; shared by every worker.
+    #[cfg(windows)]
+    pub channels: Arc<Mutex<Option<channels::ChannelSet>>>,
 }
 
 impl Default for ReplayState {
@@ -172,6 +192,9 @@ impl ReplayState {
             coord: Arc::new(Mutex::new(None)),
             allowlist: Arc::new(Mutex::new(games::GameAllowlist::new())),
             audio_names: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            app_channels: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(windows)]
+            channels: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -188,8 +211,20 @@ pub(super) fn prune_dead_coord(state: &ReplayState) {
     if let Some(c) = guard.as_ref() {
         if !c.is_alive() {
             *guard = None;
+            #[cfg(windows)]
+            stop_channels(state);
         }
     }
+}
+
+/// Stop the session's app channels (joins their capture threads).
+#[cfg(windows)]
+pub(super) fn stop_channels(state: &ReplayState) {
+    let set = match state.channels.lock() {
+        Ok(mut g) => g.take(),
+        Err(e) => e.into_inner().take(),
+    };
+    drop(set);
 }
 
 /// Capture mode for `replay_start`. Defaults to per-window when omitted.

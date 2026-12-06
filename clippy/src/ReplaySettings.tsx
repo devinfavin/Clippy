@@ -6,6 +6,8 @@ import { useReplayStatus, isReplayRunning } from "./useReplayState";
 import { logErr } from "./logErr";
 import { Accordion } from "./settings/accordion";
 import { AudioDeviceGroups, MissingDevices } from "./settings/audio-device-groups";
+import { AppChannelList } from "./settings/app-channel-list";
+import { channelSpecs, setRoute, type AudioApp, type Route, type Routes } from "./settings/app-channels";
 import { reconcileDevices } from "./settings/device-reconcile";
 import { GamesTrackedList } from "./settings/games-tracked-list";
 import { ResourceImpact } from "./settings/resource-impact";
@@ -21,6 +23,7 @@ import {
   lsBool,
   lsMap,
   lsNum,
+  readRoutes,
   type OverlayPosition,
 } from "./settings/replay-ls";
 import {
@@ -87,6 +90,12 @@ function ReplaySettingsImpl() {
   const [useProcessLoopback, setUseProcessLoopback] = useState<boolean>(
     () => lsBool(LS.processLoopback, true)
   );
+  // Sonar-style app channels (see settings/app-channels).
+  const [appChannelsOn, setAppChannelsOn] = useState<boolean>(
+    () => lsBool(LS.appChannelsOn, true)
+  );
+  const [appRoutes, setAppRoutes] = useState<Routes>(readRoutes);
+  const [audioApps, setAudioApps] = useState<AudioApp[]>([]);
 
   // ----- games allowlist -----
   const [games, setGames] = useState<string[]>([]);
@@ -321,6 +330,12 @@ function ReplaySettingsImpl() {
   useEffect(() => {
     localStorage.setItem(LS.processLoopback, String(useProcessLoopback));
   }, [useProcessLoopback]);
+  useEffect(() => {
+    localStorage.setItem(LS.appChannelsOn, String(appChannelsOn));
+  }, [appChannelsOn]);
+  useEffect(() => {
+    localStorage.setItem(LS.appRoutes, JSON.stringify(appRoutes));
+  }, [appRoutes]);
   useEffect(() => { localStorage.setItem(LS.audioOpen, String(audioOpen)); }, [audioOpen]);
   useEffect(() => { localStorage.setItem(LS.gamesOpen, String(gamesOpen)); }, [gamesOpen]);
   useEffect(() => { localStorage.setItem(LS.overlayEnabled, String(overlayEnabled)); }, [overlayEnabled]);
@@ -459,6 +474,10 @@ function ReplaySettingsImpl() {
     names[id] || deviceOsNames[id] || "Unknown device";
 
   // ----- audio helpers -----
+  const routeApp = useCallback((exe: string, route: Route) => {
+    setAppRoutes((prev) => setRoute(prev, exe, route));
+  }, []);
+
   const toggleAudioDevice = useCallback((id: string) => {
     setSelectedAudioIds((prev) => {
       const next = new Set(prev);
@@ -510,6 +529,38 @@ function ReplaySettingsImpl() {
     }, 300);
     return () => window.clearTimeout(t);
   }, [audioNames, inputNames]);
+
+  // App routing applies live, like moving an app between Sonar channels:
+  // a running buffer re-routes without restarting (channels keep what
+  // they've recorded), and a stopped one picks it up on the next start.
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const channels = appChannelsOn ? channelSpecs(appRoutes) : [];
+      invoke("replay_set_app_channels", { channels }).catch((e) =>
+        logErr("replay_set_app_channels", e)
+      );
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [appChannelsOn, appRoutes]);
+
+  // Apps with audio open, refreshed while the Audio section is visible so
+  // a newly launched app shows up without reopening Settings.
+  useEffect(() => {
+    if (!audioOpen || !appChannelsOn) return;
+    let alive = true;
+    const load = () =>
+      invoke<AudioApp[]>("replay_list_audio_apps")
+        .then((apps) => {
+          if (alive) setAudioApps(apps);
+        })
+        .catch((e) => logErr("replay_list_audio_apps", e));
+    load();
+    const t = window.setInterval(load, 3000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, [audioOpen, appChannelsOn]);
 
   // ----- derived -----
   const minutes = (durationSecs / 60).toFixed(1).replace(/\.0$/, "");
@@ -762,10 +813,14 @@ function ReplaySettingsImpl() {
         summary={(() => {
           const o = selectedAudioIds.size;
           const m = selectedInputIds.size;
-          if (o === 0 && m === 0) return "Default output (no devices selected)";
+          const c = appChannelsOn
+            ? channelSpecs(appRoutes).filter((s) => s.exes.length > 0).length
+            : 0;
           const parts: string[] = [];
+          if (o === 0 && m === 0) parts.push("Default output (no devices selected)");
           if (o > 0) parts.push(`${o} output${o === 1 ? "" : "s"}`);
           if (m > 0) parts.push(`${m} mic${m === 1 ? "" : "s"}`);
+          if (c > 0) parts.push(`${c} app channel${c === 1 ? "" : "s"}`);
           return parts.join(" · ");
         })()}
       >
@@ -782,7 +837,25 @@ function ReplaySettingsImpl() {
           </span>
         </label>
 
-        <p className="settings-section-blurb" style={{ marginTop: "var(--s-2)" }}>
+        <SettingsLabel>App channels</SettingsLabel>
+        <p className="settings-section-blurb">
+          Like Sonar's channels: route apps to Chat, Media or Aux, and each channel is saved as its own track — left out of a clip when nothing on it was audible. The focused game always gets its own track. Changes apply immediately, even while the buffer runs.
+        </p>
+        <SettingsGroup>
+          <SettingsRow title="Record app channels" subtitle="Per-app capture, Win11 22H2+">
+            <Toggle
+              value={appChannelsOn}
+              onChange={setAppChannelsOn}
+              ariaLabel="Record app channels"
+            />
+          </SettingsRow>
+        </SettingsGroup>
+        {appChannelsOn && (
+          <AppChannelList apps={audioApps} routes={appRoutes} onRoute={routeApp} />
+        )}
+
+        <SettingsLabel>Output devices</SettingsLabel>
+        <p className="settings-section-blurb">
           Pick output devices to capture as separate audio tracks in the saved MP4. Useful if you have a virtual audio router (SteelSeries Sonar, Voicemeeter) splitting game / chat / music to different outputs.
         </p>
 

@@ -11,12 +11,12 @@
 use std::sync::Arc;
 
 use super::{
-    allowlist_file, audio, capture, coordinator, games, load_recent_adds, persist_manual,
+    allowlist_file, audio, capture, coordinator, games, load_recent_adds, persist_manual, procs,
     prune_dead_coord, save_dir_pref_file, sysinfo, track_recent_add, untrack_recent_add,
 };
 use super::{
-    CaptureModeArg, EncoderPreference, ReplaySaveResult, ReplaySettings, ReplayState, ReplayStatus,
-    ResolutionMode,
+    CaptureModeArg, ChannelSpec, EncoderPreference, ReplaySaveResult, ReplaySettings, ReplayState,
+    ReplayStatus, ResolutionMode,
 };
 
 #[tauri::command]
@@ -63,6 +63,7 @@ pub fn replay_start(
     encoder_preference: Option<EncoderPreference>,
     keyframe_interval_secs: Option<Option<u32>>,
     max_concurrent_workers: Option<u32>,
+    app_channels: Option<Vec<ChannelSpec>>,
 ) -> Result<(), String> {
     {
         // Log dead-coord eviction here so the user gets a clear breadcrumb
@@ -135,14 +136,36 @@ pub fn replay_start(
         app.clone(),
     )?;
     *guard = Some(coord);
+
+    // App channels run for the whole session, alongside whichever game
+    // workers come and go.
+    let specs = {
+        let mut g = state.app_channels.lock().map_err(|e| e.to_string())?;
+        if let Some(c) = app_channels {
+            *g = c;
+        }
+        g.clone()
+    };
+    #[cfg(windows)]
+    {
+        let set =
+            super::channels::ChannelSet::start(&specs, settings.duration_secs, Some(app.clone()));
+        *state.channels.lock().map_err(|e| e.to_string())? = Some(set);
+    }
     crate::diag(
         &app,
         format!(
-            "[replay] replay_start invoked · duration={}s bitrate={}kbps audio_devices={} mics={}",
+            "[replay] replay_start invoked · duration={}s bitrate={}kbps audio_devices={} mics={} channels=[{}]",
             settings.duration_secs,
             settings.video_bitrate_kbps,
             settings.audio_device_ids.len(),
-            settings.audio_input_device_ids.len()
+            settings.audio_input_device_ids.len(),
+            specs
+                .iter()
+                .filter(|s| !s.exes.is_empty())
+                .map(|s| format!("{} ({} apps)", s.name, s.exes.len()))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     );
     Ok(())
@@ -257,6 +280,8 @@ pub fn replay_stop(
     state: tauri::State<'_, ReplayState>,
 ) -> Result<(), String> {
     let mut guard = state.coord.lock().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    super::stop_channels(&state);
     if let Some(c) = guard.take() {
         c.stop()?;
         crate::diag(&app, "[replay] replay_stop invoked");
@@ -344,6 +369,32 @@ pub fn replay_set_audio_names(
     let mut g = state.audio_names.lock().map_err(|e| e.to_string())?;
     *g = names;
     Ok(())
+}
+
+/// Route apps to channels. Takes effect immediately while the buffer runs
+/// (channels keep what they've recorded) and is remembered for the next
+/// start. The frontend calls this on mount and after every reassignment.
+#[tauri::command]
+pub fn replay_set_app_channels(
+    state: tauri::State<'_, ReplayState>,
+    channels: Vec<ChannelSpec>,
+) -> Result<(), String> {
+    *state.app_channels.lock().map_err(|e| e.to_string())? = channels.clone();
+    #[cfg(windows)]
+    if let Some(set) = state.channels.lock().map_err(|e| e.to_string())?.as_mut() {
+        set.apply(&channels);
+    }
+    Ok(())
+}
+
+/// Apps currently holding an audio session — the channel-routing list in
+/// Settings, which polls it while open; off the main thread so the walk
+/// over every endpoint's sessions never stalls the UI.
+#[tauri::command]
+pub async fn replay_list_audio_apps() -> Result<Vec<procs::AudioApp>, String> {
+    tauri::async_runtime::spawn_blocking(procs::audio_apps)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Enumerate WASAPI render endpoints. Used by the settings UI to pick which

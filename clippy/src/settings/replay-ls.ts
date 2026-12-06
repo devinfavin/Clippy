@@ -1,4 +1,5 @@
 import type { CaptureMode, EncoderPref, ResolutionKind, SaveBehavior } from "./replay-types";
+import { CHANNELS, channelSpecs, type ChannelSpec, type Route, type Routes } from "./app-channels";
 
 export const LS = {
   duration: "clippy-replay-duration-secs",
@@ -11,6 +12,8 @@ export const LS = {
   inputNames: "clippy-replay-input-device-names", // map: deviceId → custom name
   deviceOsNames: "clippy-replay-device-os-names", // map: deviceId → Windows device name
   processLoopback: "clippy-replay-process-loopback",
+  appChannelsOn: "clippy-replay-app-channels-on",
+  appRoutes: "clippy-replay-app-routes", // map: exe → "Chat" | "Media" | "Aux" | "none"
   audioOpen: "clippy-replay-audio-section-open",
   gamesOpen: "clippy-replay-games-section-open",
   qualityOpen: "clippy-replay-quality-section-open",
@@ -120,6 +123,22 @@ export function getAutoStart(): boolean {
   return localStorage.getItem(LS.autoStart) === "true";
 }
 
+/** Persisted app-channel overrides, dropping anything that isn't a route. */
+export function readRoutes(): Routes {
+  const valid = new Set<string>([...CHANNELS, "none"]);
+  const out: Routes = {};
+  for (const [exe, r] of Object.entries(lsMap(LS.appRoutes))) {
+    if (valid.has(r)) out[exe] = r as Route;
+  }
+  return out;
+}
+
+/** The channel list the backend should record: empty when app channels are
+ *  switched off. */
+export function currentChannelSpecs(): ChannelSpec[] {
+  return lsBool(LS.appChannelsOn, true) ? channelSpecs(readRoutes()) : [];
+}
+
 /**
  * Build the argument object for `replay_start` from persisted settings so the
  * Settings UI's manual Start button and the App-mount auto-start path agree
@@ -177,6 +196,7 @@ export function getReplayStartArgs(): Record<string, unknown> {
     // GOP override (encoder picks); a positive number sets seconds.
     keyframeIntervalSecs: keyframeSecs > 0 ? keyframeSecs : null,
     maxConcurrentWorkers,
+    appChannels: currentChannelSpecs(),
   };
   if (captureMode === "monitor" && monitorHwnd) {
     args.captureMode = { kind: "monitor", hmonitor: monitorHwnd };

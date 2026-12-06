@@ -52,6 +52,13 @@ pub struct AudioFormat {
     pub codec: AudioCodec,
 }
 
+/// Raw 16-bit PCM handed from a sink-mode capture to a channel mixer.
+pub struct PcmChunk {
+    /// 100-ns units from the shared epoch.
+    pub pts: i64,
+    pub data: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct AudioPacket {
     pub data: Arc<[u8]>,
@@ -435,7 +442,13 @@ mod windows_impl {
             duration_secs: u32,
             app: Option<tauri::AppHandle>,
         ) -> Result<Self, String> {
-            Self::start_with_source(CaptureSource::Device(device_id), epoch, duration_secs, app)
+            Self::start_with_source(
+                CaptureSource::Device(device_id),
+                epoch,
+                duration_secs,
+                app,
+                None,
+            )
         }
 
         /// Capture from a microphone / line-in (eCapture endpoint). `None`
@@ -455,6 +468,7 @@ mod windows_impl {
                 epoch,
                 duration_secs,
                 app,
+                None,
             )
         }
 
@@ -468,7 +482,19 @@ mod windows_impl {
             duration_secs: u32,
             app: Option<tauri::AppHandle>,
         ) -> Result<Self, String> {
-            Self::start_with_source(CaptureSource::Process(pid), epoch, duration_secs, app)
+            Self::start_with_source(CaptureSource::Process(pid), epoch, duration_secs, app, None)
+        }
+
+        /// Capture `pid`'s process tree and forward raw PCM to `sink` instead
+        /// of keeping a ring — a source for a Sonar-style channel's mixer
+        /// (see `channels`). The thread stops when the sink's receiver goes.
+        pub fn start_process_sink(
+            pid: u32,
+            epoch: Instant,
+            app: Option<tauri::AppHandle>,
+            sink: mpsc::Sender<super::PcmChunk>,
+        ) -> Result<Self, String> {
+            Self::start_with_source(CaptureSource::Process(pid), epoch, 0, app, Some(sink))
         }
 
         fn start_with_source(
@@ -476,6 +502,7 @@ mod windows_impl {
             epoch: Instant,
             duration_secs: u32,
             app: Option<tauri::AppHandle>,
+            sink: Option<mpsc::Sender<super::PcmChunk>>,
         ) -> Result<Self, String> {
             let (cmd_tx, cmd_rx) = mpsc::sync_channel::<AudioCmd>(8);
             let (init_tx, init_rx) = mpsc::sync_channel::<Result<AudioFormat, String>>(1);
@@ -483,7 +510,7 @@ mod windows_impl {
             let join_handle = thread::Builder::new()
                 .name("clippy-audio-capture".into())
                 .spawn(move || {
-                    run_capture(source, epoch, duration_secs, cmd_rx, init_tx, app);
+                    run_capture(source, epoch, duration_secs, cmd_rx, init_tx, app, sink);
                 })
                 .map_err(|e| format!("spawn audio thread: {e}"))?;
 
@@ -535,6 +562,7 @@ mod windows_impl {
         cmd_rx: mpsc::Receiver<AudioCmd>,
         init_tx: SyncSender<Result<AudioFormat, String>>,
         app: Option<tauri::AppHandle>,
+        sink: Option<mpsc::Sender<super::PcmChunk>>,
     ) {
         // Stable label for diag entries from this thread. Built before
         // `source` is consumed by the init match below so we can reference
@@ -633,7 +661,11 @@ mod windows_impl {
         // stereo formats; anything else — an endpoint that refused
         // conversion — keeps raw PCM in the ring, as before.
         let bytes_per_frame = (format.channels as u32) * (format.bits_per_sample as u32) / 8;
-        let mut aac = start_aac(&format, &label, app.as_ref());
+        let mut aac = if sink.is_some() {
+            None
+        } else {
+            start_aac(&format, &label, app.as_ref())
+        };
         // `start_aac` started MF for this thread when it returned an encoder.
         let mf_started = aac.is_some();
         if let Some((_, silent)) = &aac {
@@ -827,6 +859,20 @@ mod windows_impl {
 
                 let _ = unsafe { capture_client.ReleaseBuffer(frames) };
 
+                if let Some(sink) = &sink {
+                    // Sink mode: the channel mixer owns ring + encoding. Its
+                    // receiver gone means the channel stopped.
+                    if sink
+                        .send(super::PcmChunk {
+                            pts,
+                            data: payload.to_vec(),
+                        })
+                        .is_err()
+                    {
+                        break 'main;
+                    }
+                    continue;
+                }
                 if let Some((enc, _)) = aac.as_mut() {
                     match feed_aac(
                         enc,

@@ -273,6 +273,21 @@ fn main() {
         ),
     );
 
+    // 10b. A Sonar-style app channel, end to end: route this process to a
+    //      channel, play a quiet tone, read the channel's AAC ring back.
+    //      Optional for the same reason as 10.
+    let r = run("app_channel", false, pretty, check_app_channel);
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 9b. Capture format per device: every endpoint should deliver the
     //     48 kHz stereo 16-bit the replay ring and AAC encoder expect.
     //     Optional — an endpoint that refuses conversion still records in
@@ -1238,6 +1253,218 @@ fn check_process_loopback() -> Result<String, String> {
              capture; replay falls back to whole-device loopback."
         )),
     }
+}
+
+/// Plays a quiet sine on the default output from this process until
+/// dropped — something for per-process capture to pick up.
+#[cfg(windows)]
+struct ToneOut {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl ToneOut {
+    fn start(hz: f64, amplitude: f64) -> Result<Self, String> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let flag = std::sync::Arc::clone(&stop);
+        let join = std::thread::spawn(move || render_tone(hz, amplitude, &flag, ready_tx));
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("tone renderer didn't start".into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ToneOut {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn render_tone(
+    hz: f64,
+    amplitude: f64,
+    stop: &std::sync::atomic::AtomicBool,
+    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
+) {
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let setup = || -> Result<(IAudioClient, IAudioRenderClient, u32), String> {
+        unsafe {
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("device enumerator: {e}"))?;
+            let dev = e
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("default output: {e}"))?;
+            let client: IAudioClient = dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("activate output: {e}"))?;
+            let wfx = WAVEFORMATEX {
+                wFormatTag: 1, // PCM
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 192_000,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    1_000_000,
+                    0,
+                    &wfx,
+                    None,
+                )
+                .map_err(|e| format!("output Initialize: {e}"))?;
+            let frames = client
+                .GetBufferSize()
+                .map_err(|e| format!("GetBufferSize: {e}"))?;
+            let render: IAudioRenderClient = client
+                .GetService()
+                .map_err(|e| format!("render client: {e}"))?;
+            client.Start().map_err(|e| format!("output Start: {e}"))?;
+            Ok((client, render, frames))
+        }
+    };
+    match setup() {
+        Ok((client, render, frames)) => {
+            let _ = ready.send(Ok(()));
+            let step = std::f64::consts::TAU * hz / 48_000.0;
+            let mut phase = 0f64;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = frames - unsafe { client.GetCurrentPadding() }.unwrap_or(frames);
+                if n > 0 {
+                    if let Ok(buf) = unsafe { render.GetBuffer(n) } {
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(buf as *mut i16, n as usize * 2)
+                        };
+                        for frame in out.chunks_exact_mut(2) {
+                            let v = (phase.sin() * amplitude * i16::MAX as f64) as i16;
+                            frame[0] = v;
+                            frame[1] = v;
+                            phase += step;
+                        }
+                        let _ = unsafe { render.ReleaseBuffer(n, 0) };
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = unsafe { client.Stop() };
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+        }
+    }
+    if co.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(windows)]
+fn check_app_channel() -> Result<String, String> {
+    use clippy_lib::replay::channels::ChannelCapture;
+    use clippy_lib::replay::ChannelSpec;
+
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .ok_or("can't name this executable")?;
+    let ch = ChannelCapture::start(
+        ChannelSpec {
+            name: "Self-test".into(),
+            exes: vec![exe.clone()],
+        },
+        30,
+        None,
+    )?;
+    // Let the channel find this process and attach a capture.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    // The asking worker's clock — any instant works; PTS come back on it.
+    let worker_epoch = Instant::now();
+    if !ch.snapshot(worker_epoch)?.is_empty() {
+        return Err("channel reported audio before anything played".into());
+    }
+
+    let played = Instant::now();
+    let tone = ToneOut::start(440.0, 0.01)?; // -40 dBFS: quiet, well above the floor
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    drop(tone);
+    let tone_secs = played.elapsed().as_secs_f64();
+    // Past the mixer's 150 ms hold-back.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    let pk = ch.snapshot(worker_epoch)?;
+    if pk.is_empty() {
+        return Err(format!(
+            "played {tone_secs:.1} s of tone from {exe} but the channel recorded nothing audible"
+        ));
+    }
+    // A continuous AAC timeline: 1024 samples at 48 kHz per frame (213333⅓
+    // ticks, so steps round either way — allow 5 µs).
+    let frame = 1024 * 10_000_000 / 48_000;
+    let bad_steps: Vec<String> = pk
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| (w[1].pts - w[0].pts - frame).abs() > 50)
+        .map(|(i, w)| {
+            format!(
+                "#{}: {:+.2} ms",
+                i + 1,
+                (w[1].pts - w[0].pts - frame) as f64 / 1e4
+            )
+        })
+        .collect();
+    if !bad_steps.is_empty() {
+        return Err(format!(
+            "{} discontinuities in {} frames ({})",
+            bad_steps.len(),
+            pk.len(),
+            bad_steps.join(", ")
+        ));
+    }
+    let first_ms = pk[0].pts as f64 / 1e4;
+    let last_ms = pk[pk.len() - 1].pts as f64 / 1e4;
+    let span = (last_ms - first_ms) / 1e3;
+    if span < tone_secs - 0.3 {
+        return Err(format!(
+            "ring spans {span:.2} s for {tone_secs:.2} s of tone"
+        ));
+    }
+    // Rebased onto the worker's clock, nothing can land after the snapshot.
+    let now_ms = worker_epoch.elapsed().as_secs_f64() * 1e3;
+    if last_ms > now_ms {
+        return Err(format!(
+            "last frame at {last_ms:.0} ms is after the snapshot ({now_ms:.0} ms) - rebase is off"
+        ));
+    }
+    let f = ch.format();
+    Ok(format!(
+        "{exe}: {} AAC frames {}Hz {}ch · {first_ms:.0}..{last_ms:.0} ms on the worker clock (tone at 0..{:.0}) · silent before the tone",
+        pk.len(),
+        f.sample_rate,
+        f.channels,
+        tone_secs * 1e3
+    ))
 }
 
 #[cfg(windows)]

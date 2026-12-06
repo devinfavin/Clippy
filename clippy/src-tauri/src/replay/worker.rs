@@ -1048,9 +1048,11 @@ fn run_worker(
                     // CFR pacing isn't disturbed.
                     let video: Vec<VideoPacket> = buffer.iter().cloned().collect();
                     let handles_for_thread = Arc::clone(&audio_handles);
+                    let app_for_snap = app.clone();
                     let _ = thread::Builder::new()
                         .name("clippy-replay-snapshot".into())
                         .spawn(move || {
+                            use tauri::Manager;
                             let mut audio_tracks: Vec<AudioTrackSnapshot> = Vec::new();
                             for (handle, name, device_id) in handles_for_thread.iter() {
                                 if let Ok(packets) = handle.snapshot() {
@@ -1060,6 +1062,34 @@ fn run_worker(
                                         name: name.clone(),
                                         device_id: device_id.clone(),
                                     });
+                                }
+                            }
+                            // App channels are session-wide; rebase them onto
+                            // this worker's clock. Silent ones come back empty.
+                            let channels = app_for_snap
+                                .try_state::<super::ReplayState>()
+                                .and_then(|rs| {
+                                    rs.channels
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.as_ref().map(|s| s.captures()))
+                                })
+                                .unwrap_or_default();
+                            for ch in channels {
+                                match ch.snapshot(epoch) {
+                                    Ok(packets) if !packets.is_empty() => {
+                                        audio_tracks.push(AudioTrackSnapshot {
+                                            format: ch.format().clone(),
+                                            packets,
+                                            name: ch.name().to_string(),
+                                            device_id: String::new(),
+                                        });
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => crate::diag(
+                                        &app_for_snap,
+                                        format!("[replay] channel \"{}\" left out: {e}", ch.name()),
+                                    ),
                                 }
                             }
                             let _ = reply.send(Ok(WorkerSnapshot {

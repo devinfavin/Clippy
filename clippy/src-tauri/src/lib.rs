@@ -471,6 +471,8 @@ pub fn run() {
             replay::commands::replay_list_audio_devices,
             replay::commands::replay_list_input_devices,
             replay::commands::replay_set_audio_names,
+            replay::commands::replay_set_app_channels,
+            replay::commands::replay_list_audio_apps,
             replay::commands::replay_get_system_info,
             replay::commands::replay_list_games,
             replay::commands::replay_rescan_games,

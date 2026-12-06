@@ -1,0 +1,57 @@
+import { SelectField, SettingsGroup, SettingsRow } from "./primitives";
+import {
+  CHANNELS,
+  appLabel,
+  listedApps,
+  routeOf,
+  type AudioApp,
+  type Route,
+  type Routes,
+} from "./app-channels";
+
+const OPTIONS: ReadonlyArray<{ value: Route; label: string }> = [
+  { value: "none", label: "No channel" },
+  ...CHANNELS.map((c) => ({ value: c as Route, label: c })),
+];
+
+const STATE_TEXT = {
+  playing: "Playing now",
+  open: "Open",
+  closed: "Not running",
+} as const;
+
+/** Sonar-style routing list: one row per app with a channel picker. Lists
+ *  apps holding an audio session plus any the user routed by hand. */
+export function AppChannelList(props: {
+  apps: AudioApp[];
+  routes: Routes;
+  onRoute: (exe: string, route: Route) => void;
+}) {
+  const rows = listedApps(props.apps, props.routes);
+  if (rows.length === 0) {
+    return (
+      <p className="settings-section-blurb">
+        No apps have audio open right now — start one and it shows up here.
+      </p>
+    );
+  }
+  return (
+    <SettingsGroup>
+      {rows.map((a) => (
+        <SettingsRow
+          key={a.exe}
+          title={appLabel(a.exe)}
+          subtitle={`${a.exe} · ${STATE_TEXT[a.state]}`}
+        >
+          <SelectField
+            value={routeOf(a.exe, props.routes)}
+            onChange={(r) => props.onRoute(a.exe, r)}
+            options={OPTIONS}
+            width={130}
+            ariaLabel={`Channel for ${appLabel(a.exe)}`}
+          />
+        </SettingsRow>
+      ))}
+    </SettingsGroup>
+  );
+}
