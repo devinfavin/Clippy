@@ -439,19 +439,34 @@ fn run_worker(
         .map_err(|e| format!("video processor: {e}"))?;
 
         mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
-        // HW encoder slots known to stall (out-of-process probe, cached per
-        // driver). First worker of the process may wait ~1–2 s for it.
-        let stalled = super::encoder_probe::stalled_hw_indices(&app);
+        // Out-of-process probe, cached per driver: HW encoder slots that
+        // stall, and how far the usable one overshoots its bitrate target.
+        // First worker of the process may wait ~1–2 s for it.
+        let probe = super::encoder_probe::probe_result(&app);
+        let request_kbps = super::encoder_probe::compensated_kbps(
+            settings.video_bitrate_kbps,
+            probe.bitrate_ratio,
+        );
+        if request_kbps != settings.video_bitrate_kbps {
+            crate::diag(
+                &app,
+                format!(
+                    "[replay] encoder overshoots its bitrate ×{:.2} (calibrated) — requesting {request_kbps}kbps to land at {}kbps",
+                    probe.bitrate_ratio.unwrap_or(1.0),
+                    settings.video_bitrate_kbps
+                ),
+            );
+        }
         let (encoder, device_manager, encoder_name, rate_report) = create_h264_encoder_hw_async(
             &bundle.device,
             enc_w,
             enc_h,
-            settings.video_bitrate_kbps,
+            request_kbps,
             fps,
             1,
             settings.encoder_preference,
             settings.keyframe_interval_secs,
-            stalled,
+            &probe.stalled,
         )
         .map_err(|e| format!("HW encoder: {e}"))?;
         let event_gen: IMFMediaEventGenerator = encoder

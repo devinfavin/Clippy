@@ -90,7 +90,7 @@ pub fn replay_start(
         let _ = std::thread::Builder::new()
             .name("clippy-encoder-probe".into())
             .spawn(move || {
-                super::encoder_probe::stalled_hw_indices(&app);
+                super::encoder_probe::probe_result(&app);
             });
     }
 
