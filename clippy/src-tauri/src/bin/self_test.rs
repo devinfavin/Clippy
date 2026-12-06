@@ -288,6 +288,21 @@ fn main() {
         ),
     );
 
+    // 10a'. Rate control: does the encoder land on the configured bitrate
+    //       (after the probe's calibration)? Optional — overshoot costs RAM
+    //       and disk, not correctness.
+    let r = run("rate_control", false, pretty, check_rate_control);
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 10b. Scheduling priority (MMCSS + GPU). Optional — capture still runs
     //      at normal priority when either call is refused.
     let r = run(
@@ -533,6 +548,15 @@ fn check_hw_encoders() -> Result<String, String> {
 /// naming where the chain stalled. A healthy encoder emits ~one packet per
 /// submitted frame (minus a few frames of pipeline latency).
 #[cfg(windows)]
+/// Encoder probe, run once per self-test process and shared by every step
+/// that creates an encoder.
+#[cfg(windows)]
+fn probe_once() -> &'static (clippy_lib::replay::encoder_probe::ProbeResult, String) {
+    static PROBE: std::sync::OnceLock<(clippy_lib::replay::encoder_probe::ProbeResult, String)> =
+        std::sync::OnceLock::new();
+    PROBE.get_or_init(|| clippy_lib::replay::encoder_probe::resolve(None))
+}
+
 struct EncodeRun {
     detail: String,
     encoder_name: String,
@@ -589,18 +613,18 @@ fn run_encode_pipeline(secs: f64) -> Result<EncodeRun, String> {
     .map_err(|e| format!("video processor: {e}"))?;
     mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
     // Same selection as a replay worker: out-of-process probe (uncached
-    // here), then skip whatever stalled.
-    let (stalled, probe_summary) = clippy_lib::replay::encoder_probe::resolve(None);
+    // here), skip whatever stalled, compensate the bitrate.
+    let (probe, probe_summary) = probe_once();
     let (encoder, _dm, name, report) = create_h264_encoder_hw_async(
         &bundle.device,
         enc_w,
         enc_h,
-        30_000,
+        clippy_lib::replay::encoder_probe::compensated_kbps(30_000, probe.bitrate_ratio),
         60,
         1,
         clippy_lib::replay::EncoderPreference::Auto,
         Some(1),
-        &stalled,
+        &probe.stalled,
     )
     .map_err(|e| format!("HW encoder: {e}"))?;
     let events: IMFMediaEventGenerator = encoder.cast().map_err(|e| e.to_string())?;
@@ -699,6 +723,162 @@ fn run_encode_pipeline(secs: f64) -> Result<EncodeRun, String> {
             encoder_name: name,
             packets: out,
         })
+    }
+}
+
+/// Encode 3 s of low-amplitude noise at a fixed target, with the same
+/// calibration compensation a replay worker applies, and check the output
+/// lands near the target. (Gray ±8 noise is hard to compress yet above the
+/// encoder's max-QP floor, so output tracks the bit budget.)
+#[cfg(windows)]
+fn check_rate_control() -> Result<String, String> {
+    use clippy_lib::replay::capture::windows_impl::create_d3d11_device;
+    use clippy_lib::replay::encoder::windows_impl::{
+        create_h264_encoder_hw_async, force_keyframe, mf_shutdown, mf_startup,
+        process_output_async, submit_nv12_texture,
+    };
+    use clippy_lib::replay::encoder_probe::compensated_kbps;
+    use clippy_lib::replay::vproc::windows_impl::VideoProcessor;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaEventGenerator, METransformHaveOutput, METransformNeedInput,
+        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MF_EVENT_FLAG_NO_WAIT,
+    };
+
+    const W: u32 = 1280;
+    const H: u32 = 720;
+    const TARGET_KBPS: u32 = 20_000;
+    const SECS: f64 = 3.0;
+
+    let bundle = create_d3d11_device().map_err(|e| format!("D3D11: {e}"))?;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: W,
+        Height: H,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut bgra: Option<ID3D11Texture2D> = None;
+    unsafe { bundle.device.CreateTexture2D(&desc, None, Some(&mut bgra)) }
+        .map_err(|e| format!("noise texture: {e}"))?;
+    let bgra = bgra.ok_or("noise texture")?;
+    let vp = VideoProcessor::new(&bundle.device, &bundle.context, W, H, W, H, 60)
+        .map_err(|e| format!("video processor: {e}"))?;
+    mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
+    let (probe, _) = probe_once();
+    let request_kbps = compensated_kbps(TARGET_KBPS, probe.bitrate_ratio);
+    let (encoder, _dm, name, _report) = create_h264_encoder_hw_async(
+        &bundle.device,
+        W,
+        H,
+        request_kbps,
+        60,
+        1,
+        clippy_lib::replay::EncoderPreference::Auto,
+        Some(1),
+        &probe.stalled,
+    )
+    .map_err(|e| format!("HW encoder: {e}"))?;
+    let events: IMFMediaEventGenerator = encoder.cast().map_err(|e| e.to_string())?;
+    let nowait = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0);
+
+    // Pre-generated and cycled: building 3.7 MB of noise per frame live
+    // can't keep 60 fps in a debug build. The encoder references only the
+    // previous frame, so each is new content.
+    let mut rng: u64 = 0x2545_F491_4F6C_DD1D;
+    let frames: Vec<Vec<u8>> = (0..8)
+        .map(|_| {
+            let mut f = vec![0u8; (W * H * 4) as usize];
+            for chunk in f.chunks_exact_mut(8) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                for (d, s) in chunk.iter_mut().zip(rng.to_le_bytes()) {
+                    *d = 120 + (s & 15);
+                }
+            }
+            f
+        })
+        .collect();
+    let mut kf = clippy_lib::replay::buffer::KeyframeEnforcer::new(10_000_000);
+    let (mut need_input, mut next_slot) = (false, 0i64);
+    let (mut submitted, mut packets, mut bytes) = (0u32, 0u32, 0u64);
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs_f64() < SECS {
+        while let Ok(ev) = unsafe { events.GetEvent(nowait) } {
+            let t = unsafe { ev.GetType() }.unwrap_or(0);
+            if t == METransformNeedInput.0 as u32 {
+                need_input = true;
+            } else if t == METransformHaveOutput.0 as u32 {
+                if let Ok(Some((data, pts, key))) = process_output_async(&encoder) {
+                    kf.on_output(pts, key);
+                    packets += 1;
+                    bytes += data.len() as u64;
+                }
+            }
+        }
+        let slot = (t0.elapsed().as_micros() / 16_667) as i64;
+        if need_input && slot >= next_slot {
+            let frame = &frames[submitted as usize % frames.len()];
+            unsafe {
+                bundle.context.UpdateSubresource(
+                    &bgra,
+                    0,
+                    None,
+                    frame.as_ptr() as *const _,
+                    W * 4,
+                    0,
+                )
+            };
+            vp.convert(&bgra).map_err(|e| format!("convert: {e}"))?;
+            let pts = slot * 166_666;
+            if kf.should_force(pts) {
+                let _ = force_keyframe(&encoder);
+            }
+            submit_nv12_texture(&encoder, vp.nv12_texture(), pts, 166_666)
+                .map_err(|e| format!("ProcessInput: {e}"))?;
+            submitted += 1;
+            need_input = false;
+            next_slot = slot + 1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    drop(encoder);
+    mf_shutdown();
+
+    if packets < 60 {
+        return Err(format!(
+            "{name}: only {packets} packets for {submitted} frames in {SECS}s"
+        ));
+    }
+    // Rate over the frames actually encoded (60 fps PTS), so pipeline latency
+    // at the end of the run doesn't skew it.
+    let kbps = (bytes as f64 * 8.0 / (packets as f64 / 60.0) / 1000.0) as u32;
+    let ratio = kbps as f64 / TARGET_KBPS as f64;
+    let calibration = match probe.bitrate_ratio {
+        Some(r) => format!("calibrated ×{r:.2} → requested {request_kbps}kbps"),
+        None => "uncalibrated".into(),
+    };
+    let detail = format!(
+        "{name} {W}x{H} noise: target {TARGET_KBPS}kbps → actual {kbps}kbps ({ratio:.2}×) over {packets} packets · {calibration}"
+    );
+    if (0.7..=1.35).contains(&ratio) {
+        Ok(detail)
+    } else {
+        Err(format!("bitrate off target — {detail}"))
     }
 }
 
