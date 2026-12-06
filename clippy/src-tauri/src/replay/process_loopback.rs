@@ -61,7 +61,8 @@ use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IAudioCaptureClient, IAudioClient,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
     WAVEFORMATEX,
@@ -270,30 +271,51 @@ pub fn init_process_capture(
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| "process loopback activation timed out".to_string())??;
 
-    // Process Loopback requires a fixed wave format per Microsoft's docs:
-    // 16-bit PCM, 44.1 kHz, stereo. Other rates fail with E_INVALIDARG.
-    let wave = WAVEFORMATEX {
-        wFormatTag: 1, // WAVE_FORMAT_PCM
-        nChannels: 2,
-        nSamplesPerSec: 44_100,
-        nAvgBytesPerSec: 44_100 * 2 * 2,
-        nBlockAlign: 2 * 2,
-        wBitsPerSample: 16,
-        cbSize: 0,
+    // Preferred: the same 48 kHz stereo 16-bit every other track captures
+    // at, converted by the audio engine. Fallback: Microsoft's documented
+    // Process Loopback format, 44.1 kHz stereo 16-bit — still a format the
+    // AAC encoder takes. (The client is only reusable after a failed
+    // Initialize for this one retry because activation is expensive here;
+    // WASAPI leaves an uninitialized client uninitialized on failure.)
+    let wanted = super::audio::capture_wave_format();
+    let converted = unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            2_000_000,
+            0,
+            &wanted,
+            None,
+        )
     };
-
-    unsafe {
-        audio_client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                2_000_000,
-                0,
-                &wave,
-                None,
-            )
-            .map_err(|e| format!("init process loopback client: {e}"))?;
-    }
+    let wave = if converted.is_ok() {
+        wanted
+    } else {
+        let wave = WAVEFORMATEX {
+            wFormatTag: 1, // WAVE_FORMAT_PCM
+            nChannels: 2,
+            nSamplesPerSec: 44_100,
+            nAvgBytesPerSec: 44_100 * 2 * 2,
+            nBlockAlign: 2 * 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        unsafe {
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    2_000_000,
+                    0,
+                    &wave,
+                    None,
+                )
+                .map_err(|e| format!("init process loopback client: {e}"))?;
+        }
+        wave
+    };
 
     let capture_client: IAudioCaptureClient = unsafe {
         audio_client
@@ -305,9 +327,9 @@ pub fn init_process_capture(
         audio_client,
         capture_client,
         AudioFormat {
-            sample_rate: 44_100,
-            channels: 2,
-            bits_per_sample: 16,
+            sample_rate: wave.nSamplesPerSec,
+            channels: wave.nChannels,
+            bits_per_sample: wave.wBitsPerSample,
             is_float: false,
         },
     ))

@@ -273,6 +273,22 @@ fn main() {
         ),
     );
 
+    // 9b. Capture format per device: every endpoint should deliver the
+    //     48 kHz stereo 16-bit the replay ring and AAC encoder expect.
+    //     Optional — an endpoint that refuses conversion still records in
+    //     its own mix format.
+    let r = run("audio_capture_formats", false, pretty, check_audio_formats);
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 10a. End-to-end encode at normal priority (before 10b raises it —
     //       GPU priority is process-wide and sticky). Required: this is the
     //       replay buffer's whole hot path.
@@ -954,6 +970,107 @@ fn check_scheduling_priority() -> Result<String, String> {
     Ok("MMCSS Capture + Audio entered; GPU scheduling priority HIGH".into())
 }
 
+/// Open every active output (loopback) and input endpoint the way a replay
+/// worker does and report the format each delivers.
+#[cfg(windows)]
+fn check_audio_formats() -> Result<String, String> {
+    use clippy_lib::replay::audio::{
+        enumerate_capture_devices, enumerate_render_devices, AudioCaptureHandle,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let epoch = Instant::now();
+    let mut converted = 0;
+    let mut open: Vec<(String, AudioCaptureHandle)> = Vec::new();
+    let mut native: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let outputs = enumerate_render_devices();
+    let inputs = enumerate_capture_devices();
+    for (d, is_input) in outputs
+        .iter()
+        .map(|d| (d, false))
+        .chain(inputs.iter().map(|d| (d, true)))
+    {
+        let handle = if is_input {
+            AudioCaptureHandle::start_input(Some(d.id.clone()), epoch, 2, None)
+        } else {
+            AudioCaptureHandle::start(Some(d.id.clone()), epoch, 2, None)
+        };
+        match handle {
+            Ok(h) => {
+                let f = h.format();
+                if (f.sample_rate, f.channels, f.bits_per_sample, f.is_float)
+                    == (48_000, 2, 16, false)
+                {
+                    converted += 1;
+                    open.push((d.name.clone(), h));
+                } else {
+                    native.push(format!(
+                        "{} ({}Hz {}ch {}-bit{})",
+                        d.name,
+                        f.sample_rate,
+                        f.channels,
+                        f.bits_per_sample,
+                        if f.is_float { " float" } else { "" }
+                    ));
+                }
+            }
+            Err(e) => failed.push(format!("{}: {e}", d.name)),
+        }
+    }
+    // Let the converted streams run, then check the rate of every one that
+    // delivered data (idle outputs deliver nothing in loopback — fine).
+    // Converted 48 kHz stereo 16-bit is 192 000 bytes/s.
+    let t0 = Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let mut flowing = 0;
+    let mut bad_rate: Vec<String> = Vec::new();
+    for (name, h) in &open {
+        let packets = h.snapshot().unwrap_or_default();
+        if packets.len() < 10 {
+            continue;
+        }
+        flowing += 1;
+        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        let span = (packets.last().unwrap().pts - packets[0].pts) as f64 / 10_000_000.0;
+        let secs = if span > 0.2 {
+            span
+        } else {
+            t0.elapsed().as_secs_f64()
+        };
+        let rate = bytes as f64 / secs;
+        // Too fast means the stream isn't really what it's labelled (an
+        // unconverted 96 kHz 7.1 float stream runs 16x over). Too slow is
+        // fine: a loopback source only delivers while something renders to it.
+        if rate > 240_000.0 {
+            bad_rate.push(format!("{name}: {rate:.0} B/s"));
+        }
+    }
+    drop(open);
+    if co.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    let total = outputs.len() + inputs.len();
+    let mut detail = format!(
+        "{converted}/{total} endpoints deliver 48 kHz stereo 16-bit · {flowing} carrying data, none faster than real time"
+    );
+    if !bad_rate.is_empty() {
+        detail.push_str(&format!(" · unexpected byte rate: {}", bad_rate.join(", ")));
+        failed.push("byte rate".into());
+    }
+    if !native.is_empty() {
+        detail.push_str(&format!(" · native format: {}", native.join(", ")));
+    }
+    if !failed.is_empty() {
+        detail.push_str(&format!(" · failed: {}", failed.join("; ")));
+    }
+    if native.is_empty() && failed.is_empty() {
+        Ok(detail)
+    } else {
+        Err(detail)
+    }
+}
+
 #[cfg(windows)]
 fn check_process_loopback() -> Result<String, String> {
     // Try to activate Process Loopback against this very test process. On
@@ -978,7 +1095,13 @@ fn check_process_loopback() -> Result<String, String> {
         clippy_lib::replay::audio::AudioCaptureHandle::start_for_process(pid, epoch, 10, None);
     unsafe { CoUninitialize() };
     match res {
-        Ok(_handle) => Ok(format!("activated process loopback for pid {pid}")),
+        Ok(handle) => {
+            let f = handle.format();
+            Ok(format!(
+                "activated process loopback for pid {pid} · {}Hz {}ch {}-bit",
+                f.sample_rate, f.channels, f.bits_per_sample
+            ))
+        }
         // This step exercises the same code path as the in-app worker. (The
         // 0x8000000E failure it used to report — once blamed on this
         // harness — was the completion handler not being IAgileObject, and

@@ -228,6 +228,8 @@ mod resolve_tests {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_impl::capture_wave_format;
+#[cfg(windows)]
 pub use windows_impl::AudioCaptureHandle;
 
 #[cfg(windows)]
@@ -243,7 +245,9 @@ mod windows_impl {
         eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE,
     };
 
     // wFormatTag values from mmeapi.h — not re-exported by name in this windows-rs.
@@ -844,27 +848,52 @@ mod windows_impl {
                     .map_err(|e| format!("default endpoint: {e}"))?,
             };
 
-            let audio_client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("activate audio client: {e}"))?;
-
-            let mix_format_ptr = audio_client
-                .GetMixFormat()
-                .map_err(|e| format!("get mix format: {e}"))?;
-
-            let format = parse_wave_format(mix_format_ptr);
-
-            // Loopback requires SHARED mode. Buffer ~200 ms.
-            audio_client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    stream_flags,
-                    2_000_000,
-                    0,
-                    mix_format_ptr,
-                    None,
-                )
-                .map_err(|e| format!("init audio client: {e}"))?;
+            // Preferred: the audio engine converts to `CAPTURE_FORMAT`
+            // (AUTOCONVERTPCM inserts a resampler + channel matrixer), so
+            // every track arrives as 48 kHz stereo 16-bit regardless of the
+            // endpoint's mix format. Loopback requires SHARED mode; buffer
+            // ~200 ms.
+            let activate = || -> Result<IAudioClient, String> {
+                device
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("activate audio client: {e}"))
+            };
+            let audio_client = activate()?;
+            let wanted = capture_wave_format();
+            let converted = audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                &wanted,
+                None,
+            );
+            let (audio_client, format) = match converted {
+                Ok(()) => (audio_client, CAPTURE_FORMAT),
+                // Endpoint refused the conversion: its own mix format, as
+                // before. A fresh client — a failed Initialize isn't
+                // guaranteed to leave the old one reusable.
+                Err(_) => {
+                    let audio_client = activate()?;
+                    let mix_format_ptr = audio_client
+                        .GetMixFormat()
+                        .map_err(|e| format!("get mix format: {e}"))?;
+                    let format = parse_wave_format(mix_format_ptr);
+                    audio_client
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            stream_flags,
+                            2_000_000,
+                            0,
+                            mix_format_ptr,
+                            None,
+                        )
+                        .map_err(|e| format!("init audio client: {e}"))?;
+                    (audio_client, format)
+                }
+            };
 
             // CoTaskMemFree per WASAPI contract — but the WAVEFORMATEX is now
             // owned by the client which copied it, so we can free our copy.
@@ -876,6 +905,34 @@ mod windows_impl {
                 .map_err(|e| format!("get capture client: {e}"))?;
 
             Ok((audio_client, capture_client, format))
+        }
+    }
+
+    /// What every capture asks WASAPI for: 48 kHz stereo 16-bit PCM.
+    ///
+    /// Sonar's virtual outputs run at 96 kHz 7.1 float — 3 MB/s per track
+    /// held in the replay ring, vs 192 KB/s here — and saved replays fold to
+    /// stereo anyway (exports did already; the user chose stereo for saves
+    /// on 2026-12-06). It's also exactly what Media Foundation's AAC encoder
+    /// accepts.
+    pub(crate) const CAPTURE_FORMAT: AudioFormat = AudioFormat {
+        sample_rate: 48_000,
+        channels: 2,
+        bits_per_sample: 16,
+        is_float: false,
+    };
+
+    pub(crate) fn capture_wave_format() -> WAVEFORMATEX {
+        let f = CAPTURE_FORMAT;
+        let block_align = f.channels * f.bits_per_sample / 8;
+        WAVEFORMATEX {
+            wFormatTag: 1, // WAVE_FORMAT_PCM
+            nChannels: f.channels,
+            nSamplesPerSec: f.sample_rate,
+            nAvgBytesPerSec: f.sample_rate * block_align as u32,
+            nBlockAlign: block_align,
+            wBitsPerSample: f.bits_per_sample,
+            cbSize: 0,
         }
     }
 
