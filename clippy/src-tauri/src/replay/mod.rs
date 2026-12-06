@@ -10,6 +10,7 @@ pub mod encoder;
 pub mod encoder_probe;
 pub mod focus;
 pub mod games;
+pub mod mp4;
 #[cfg(feature = "poc")]
 pub mod poc;
 #[cfg(windows)]
@@ -641,6 +642,8 @@ pub(super) async fn finish_save(
         &snap.audio_tracks,
         snap.fps,
         &snap.encoder_name,
+        snap.width,
+        snap.height,
         &out,
         Some((app, save_id)),
     )
@@ -663,9 +666,14 @@ pub(super) async fn finish_save(
     crate::diag(
         app,
         format!(
-            "[replay] save · h264 {}ms ({:.1}MB) · pcm {}ms ({:.1}MB) · bsf {}ms · ffmpeg {}ms · probe {}ms · total {}ms · eff_fps={:.2}/cfg={}",
+            "[replay] save · video {}ms ({:.1}MB, {}) · pcm {}ms ({:.1}MB) · bsf {}ms · ffmpeg {}ms · probe {}ms · total {}ms · eff_fps={:.2}/cfg={}",
             timings.h264_write_ms,
             timings.h264_bytes as f64 / (1024.0 * 1024.0),
+            if timings.video_secs.is_some() {
+                "timestamped mp4"
+            } else {
+                "raw h264"
+            },
             timings.pcm_write_ms,
             timings.pcm_bytes as f64 / (1024.0 * 1024.0),
             timings.bsf_pass_ms,
@@ -677,15 +685,25 @@ pub(super) async fn finish_save(
         ),
     );
 
-    // Post-save sanity check: probe the muxed output and compare against
-    // `effective_fps` (the rate we asked ffmpeg to mux at), NOT the
-    // configured `snap.fps`. With the framerate-stretch fix, video is muxed
-    // at the actual encoder rate so audio/video align — the configured fps
-    // is the worker's target, which the encoder may not have hit. A real
-    // mismatch (bsf gate misfire on a new AMD-like vendor, or ffmpeg
-    // ignoring our -framerate for some reason) still surfaces because the
-    // probe sees a rate fundamentally different from what we requested.
-    if let Some((probed_fps, probed_dur)) = timings.probed {
+    // Post-save sanity check against the probed output. Timestamped path:
+    // the clip must be as long as the video that was written (frame rate is
+    // variable there, so it proves nothing). Raw H.264 fallback: the probed
+    // rate must match `effective_fps`, the rate the demuxer was forced to —
+    // a big gap means the bsf gate misfired or `-framerate` was ignored.
+    if let (Some((probed_fps, probed_dur)), Some(expect)) = (timings.probed, timings.video_secs) {
+        let delta = (probed_dur - expect).abs();
+        crate::diag(
+            app,
+            if delta > 0.1 {
+                format!(
+                    "[replay] save · ⚠ duration mismatch — wrote {expect:.2}s of video, probed {probed_dur:.2}s (Δ={delta:.2}) · {probed_fps:.2}fps · encoder=\"{}\" · please report",
+                    snap.encoder_name
+                )
+            } else {
+                format!("[replay] save · verified dur={probed_dur:.2}s · {probed_fps:.2}fps")
+            },
+        );
+    } else if let Some((probed_fps, probed_dur)) = timings.probed {
         let fps_delta = (probed_fps - timings.effective_fps).abs();
         if fps_delta > 0.5 {
             crate::diag(

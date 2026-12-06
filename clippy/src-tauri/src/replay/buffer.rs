@@ -45,6 +45,22 @@ pub fn parameter_sets(data: &[u8]) -> Option<Vec<u8>> {
     (sps && pps).then_some(out)
 }
 
+/// The first SPS and PPS NAL units (header byte onward, no start codes) at
+/// the head of an access unit — what an MP4 `avcC` box carries.
+pub fn split_parameter_sets(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (mut sps, mut pps) = (None, None);
+    for nal in annexb_nals(data) {
+        let Some(&header) = nal.first() else { continue };
+        match header & 0x1F {
+            NAL_SLICE | NAL_IDR_SLICE => break,
+            NAL_SPS if sps.is_none() => sps = Some(nal.to_vec()),
+            NAL_PPS if pps.is_none() => pps = Some(nal.to_vec()),
+            _ => {}
+        }
+    }
+    Some((sps?, pps?))
+}
+
 /// Keep every keyframe self-describing. Remembers the latest SPS/PPS seen in
 /// any packet and prepends them to a keyframe that arrives without.
 ///
@@ -126,7 +142,7 @@ impl KeyframeEnforcer {
 
 /// NAL unit payloads (header byte onward, start codes stripped) in an Annex B
 /// byte stream. Accepts 3- and 4-byte start codes.
-fn annexb_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn annexb_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     // Positions just past each 00 00 01 start code.
     let mut starts = Vec::new();
     let mut i = 0;

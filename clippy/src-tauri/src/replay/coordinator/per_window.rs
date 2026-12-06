@@ -238,6 +238,8 @@ pub(super) fn run_per_window(
                         fps: entry.handle.fps,
                         window_title: entry.title.clone(),
                         encoder_name: entry.handle.encoder_name.clone(),
+                        width: entry.handle.enc_width,
+                        height: entry.handle.enc_height,
                     }),
                     None => Err("no game has been captured this session — focus a game in the allowlist first".into()),
                 };

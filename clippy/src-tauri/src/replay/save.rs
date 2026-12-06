@@ -22,16 +22,66 @@ pub async fn write_h264_raw(packets: &[VideoPacket], path: &Path) -> std::io::Re
     writer.flush().await
 }
 
-/// Stream PCM bytes for one audio track to disk. Same rationale as
-/// `write_h264_raw` — avoid the whole-track Vec allocation.
-async fn write_pcm_raw(track: &AudioTrackSnapshot, path: &Path) -> std::io::Result<()> {
+/// Stream PCM bytes for one audio track to disk: `pad_bytes` of silence,
+/// then the track minus its first `skip_bytes` (alignment — see
+/// `audio_alignment`). Same rationale as `write_h264_raw` — avoid the
+/// whole-track Vec allocation.
+async fn write_pcm_raw(
+    track: &AudioTrackSnapshot,
+    skip_bytes: u64,
+    pad_bytes: u64,
+    path: &Path,
+) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let file = tokio::fs::File::create(path).await?;
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    // Zero bytes are silence for every format WASAPI hands us (IEEE float
+    // and signed integer PCM).
+    let zeros = [0u8; 64 * 1024];
+    let mut pad = pad_bytes as usize;
+    while pad > 0 {
+        let n = pad.min(zeros.len());
+        writer.write_all(&zeros[..n]).await?;
+        pad -= n;
+    }
+    let mut skip = skip_bytes as usize;
     for p in &track.packets {
-        writer.write_all(&p.data).await?;
+        if skip >= p.data.len() {
+            skip -= p.data.len();
+            continue;
+        }
+        writer.write_all(&p.data[skip..]).await?;
+        skip = 0;
     }
     writer.flush().await
+}
+
+/// How to line one audio track up with the video's first frame at `video_t0`
+/// (both 100 ns PTS): `(bytes to drop from the front, bytes of silence to
+/// prepend)` — whole sample frames either way.
+///
+/// The video starts at its first keyframe and each audio track wherever its
+/// own ring happened to begin, so their first PTS differ — by 434 ms in one
+/// field log. Raw PCM used to be muxed at t = 0 alongside the video, putting
+/// audio that much early. Audio that starts first is trimmed; audio that
+/// starts later is padded with silence, so every PCM input begins exactly at
+/// the first frame. (Padding rather than ffmpeg's `-itsoffset`, which the
+/// bundled build ignored for these raw PCM inputs — caught by the
+/// self-test's `save_path` step.)
+fn audio_alignment(
+    audio_t0: i64,
+    sample_rate: u32,
+    bytes_per_frame: u64,
+    total_bytes: u64,
+    video_t0: i64,
+) -> (u64, u64) {
+    let frames = |gap: i64| (gap as f64 * sample_rate as f64 / 10_000_000.0).round() as u64;
+    let lead = video_t0 - audio_t0;
+    if lead > 0 {
+        ((frames(lead) * bytes_per_frame).min(total_bytes), 0)
+    } else {
+        (0, frames(-lead) * bytes_per_frame)
+    }
 }
 
 /// Resolve a sidecar binary (ffmpeg / ffprobe / etc.) across the layouts we
@@ -76,7 +126,7 @@ pub fn ffmpeg_path() -> Result<PathBuf, String> {
     sidecar_path("ffmpeg")
 }
 
-fn ffprobe_path() -> Result<PathBuf, String> {
+pub fn ffprobe_path() -> Result<PathBuf, String> {
     sidecar_path("ffprobe")
 }
 
@@ -176,6 +226,11 @@ pub struct SaveTimings {
     /// Muxing at `effective_fps` instead keeps video duration == audio
     /// duration == wall-clock duration.
     pub effective_fps: f64,
+    /// Video duration written to the timestamped MP4 (first frame to end of
+    /// last), when that path ran; `None` on the raw H.264 fallback. The
+    /// post-save check compares the probed duration against it — frame rate
+    /// isn't meaningful there, since skipped slots make it variable.
+    pub video_secs: Option<f64>,
 }
 
 /// Probe the muxed output and parse its first video stream's frame rate +
@@ -226,11 +281,14 @@ async fn probe_saved_clip(mp4: &Path) -> Option<(f64, f64)> {
 /// the in-game overlay can reflect "writing → bsf → muxing → finalizing".
 /// Pure-Rust call sites (`clippy-self-test`'s `save_path` step, test
 /// harnesses) pass `None` and skip the events.
+#[allow(clippy::too_many_arguments)]
 pub async fn write_and_mux(
     packets: &[VideoPacket],
     audio_tracks: &[AudioTrackSnapshot],
     fps: u32,
     encoder_name: &str,
+    width: u32,
+    height: u32,
     out_mp4: &Path,
     progress: Option<(&tauri::AppHandle, u64)>,
 ) -> Result<SaveTimings, String> {
@@ -335,26 +393,98 @@ pub async fn write_and_mux(
     std::fs::create_dir_all(&save_dir)
         .map_err(|e| format!("create save temp dir {}: {e}", save_dir.display()))?;
 
-    // Stage video.
-    let h264_path = save_dir.join("raw.h264");
+    // Stage video. Preferred: an MP4 carrying every sample's real timestamp
+    // (see `mp4`), so ffmpeg stream-copies it with no frame-rate guesswork or
+    // SPS rewrite, and audio is aligned to the true first frame. Fallback —
+    // the encoder emitted B-frames, or no usable keyframe — is the original
+    // raw Annex B path.
     let h264_bytes: u64 = packets.iter().map(|p| p.data.len() as u64).sum();
-    let h264_start = Instant::now();
-    if let Err(e) = write_h264_raw(packets, &h264_path).await {
-        let _ = tokio::fs::remove_dir_all(&save_dir).await;
-        return Err(format!("write h264: {e}"));
+    let video_start = Instant::now();
+    let video_mp4_path = save_dir.join("video.mp4");
+    let timestamped = {
+        let owned: Vec<VideoPacket> = packets.to_vec();
+        let path = video_mp4_path.clone();
+        tokio::task::spawn_blocking(move || {
+            super::mp4::write_video_mp4(&owned, width, height, &path)
+        })
+        .await
+        .map_err(|e| format!("video mp4 task: {e}"))?
+    };
+    match (&timestamped, progress) {
+        (Ok(v), Some((app, _))) if v.skipped_leading > 0 => crate::diag(
+            app,
+            format!(
+                "[replay] save · dropped {} leading packet(s) before the first keyframe",
+                v.skipped_leading
+            ),
+        ),
+        (Err(e), Some((app, _))) => crate::diag(
+            app,
+            format!("[replay] save · timestamped MP4 unavailable ({e}) — using raw H.264 path"),
+        ),
+        _ => {}
     }
-    let h264_write_ms = h264_start.elapsed().as_millis() as u64;
+    let video_t0 = timestamped.as_ref().ok().map(|v| v.first_pts);
+    let h264_write_ms;
+    let mut bsf_pass_ms = 0;
+    let mut args: Vec<String> = vec!["-y".into()];
+    if video_t0.is_some() {
+        h264_write_ms = video_start.elapsed().as_millis() as u64;
+        args.push("-i".into());
+        args.push(video_mp4_path.to_string_lossy().into_owned());
+    } else {
+        let (write_ms, bsf_ms) = stage_raw_h264(
+            packets,
+            fps,
+            encoder_name,
+            &save_dir,
+            &emit_stage,
+            &mut args,
+        )
+        .await?;
+        h264_write_ms = write_ms;
+        bsf_pass_ms = bsf_ms;
+    }
 
-    // Stage each audio track as a separate raw PCM file.
+    // Stage each audio track as a separate raw PCM file, aligned to the
+    // video's first frame when its timestamp is known.
     let pcm_start = Instant::now();
     let mut pcm_bytes: u64 = 0;
-    let mut audio_paths: Vec<(PathBuf, &AudioTrackSnapshot)> = Vec::new();
+    let mut audio_inputs: Vec<(PathBuf, &AudioTrackSnapshot)> = Vec::new();
     for (i, track) in audio_tracks.iter().enumerate() {
         if track.packets.is_empty() {
             continue;
         }
+        let total: u64 = track.packets.iter().map(|p| p.data.len() as u64).sum();
+        let bytes_per_frame =
+            (track.format.channels as u64) * (track.format.bits_per_sample as u64) / 8;
+        let (skip, pad) = match video_t0 {
+            Some(v0) => audio_alignment(
+                track.packets[0].pts,
+                track.format.sample_rate,
+                bytes_per_frame.max(1),
+                total,
+                v0,
+            ),
+            None => (0, 0),
+        };
+        if let (Some(_), Some((app, _))) = (video_t0, progress) {
+            let per_sec = bytes_per_frame * track.format.sample_rate as u64;
+            let ms = |bytes: u64| (bytes * 1000).checked_div(per_sec).unwrap_or(0);
+            crate::diag(
+                app,
+                format!(
+                    "[replay] save · audio[{i}] aligned to first video frame: trimmed {}ms, padded {}ms",
+                    ms(skip),
+                    ms(pad)
+                ),
+            );
+        }
+        if skip >= total {
+            continue; // nothing overlaps the video
+        }
         let path = save_dir.join(format!("a{i}.pcm"));
-        if let Err(e) = write_pcm_raw(track, &path).await {
+        if let Err(e) = write_pcm_raw(track, skip, pad, &path).await {
             // Skip this track but keep going — better to save without audio
             // than to fail the whole save. Route through diag so "I picked
             // 4 devices but only got 3 in the MP4" has a trace.
@@ -366,207 +496,22 @@ pub async fn write_and_mux(
             }
             continue;
         }
-        pcm_bytes += track
-            .packets
-            .iter()
-            .map(|p| p.data.len() as u64)
-            .sum::<u64>();
-        audio_paths.push((path, track));
+        pcm_bytes += total - skip + pad;
+        push_pcm_input(&mut args, track, &path);
+        audio_inputs.push((path, track));
     }
     let pcm_write_ms = pcm_start.elapsed().as_millis() as u64;
 
+    // Frame rate the buffer actually ran at, for the save diag and the
+    // post-save probe comparison (the legacy path also muxes at it).
+    let effective_fps = effective_fps(packets, fps);
+
     let ffmpeg = ffmpeg_path()?;
-
-    // Pass 1 (AMD only): rewrite the H.264 SPS VUI timing in the raw stream
-    // BEFORE the main mux reads it. The AMD encoder MFT writes SPS that
-    // ffmpeg's H.264 parser interprets as half-rate (e.g. 30fps for a 60fps
-    // capture); that locks the parser's packet PTS spacing to 1/30s during
-    // demux, doubling the saved-clip duration. An output bsf can't fix this
-    // — output bsfs run AFTER the muxer has already received packets with
-    // their (wrong) PTS. So we do a tiny pre-pass that rewrites the SPS
-    // in-place; the main mux below then sees a stream the parser interprets
-    // at full rate.
-    //
-    // NVENC, QSV, and the software encoder all write correct SPS and don't
-    // need this — skipping the pass saves ~7-10s per minute of clip there
-    // because CBS has to parse every NAL header to find the SPS. The
-    // post-save ffprobe verification (task 3.2) catches the case where a
-    // new encoder vendor also has the AMD bug and we missed it in the gate.
-    let needs_bsf = needs_bsf_pass(encoder_name);
-    let bsf_start = Instant::now();
-    let mux_input_path: PathBuf = if needs_bsf {
-        emit_stage("bsf");
-        let h264_fixed_path = save_dir.join("fixed.h264");
-        let bsf_result = {
-            let mut cmd = tokio::process::Command::new(&ffmpeg);
-            cmd.args([
-                "-y",
-                "-i",
-                h264_path.to_string_lossy().as_ref(),
-                "-c",
-                "copy",
-                "-bsf:v",
-                &format!(
-                    "h264_metadata=tick_rate={}:fixed_frame_rate_flag=1",
-                    fps * 2
-                ),
-                "-f",
-                "h264",
-                h264_fixed_path.to_string_lossy().as_ref(),
-            ]);
-            #[cfg(windows)]
-            cmd.creation_flags(0x08000000);
-            cmd.output().await
-        };
-        match &bsf_result {
-            Err(e) => {
-                let _ = tokio::fs::remove_dir_all(&save_dir).await;
-                return Err(format!("ffmpeg sps-rewrite spawn ({ffmpeg:?}): {e}"));
-            }
-            Ok(out) if !out.status.success() => {
-                let _ = tokio::fs::remove_dir_all(&save_dir).await;
-                return Err(format!(
-                    "ffmpeg sps-rewrite failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-            _ => {}
-        }
-        h264_fixed_path
-    } else {
-        h264_path.clone()
-    };
-    let bsf_pass_ms = bsf_start.elapsed().as_millis() as u64;
-
-    // Compute the actual framerate of the captured bitstream. The worker's
-    // pacing targets `fps` (e.g. 60), but the encoder can back-pressure below
-    // that, leaving skipped slots. (The ~56.5 fps once observed on AMD under
-    // 2K capture was mostly the worker's old pacing drift — fixed with
-    // absolute-slot pacing — but genuine back-pressure can still happen.)
-    // The buffer then holds
-    // (say) 3376 packets spanning 60 s of wall-clock, but muxing at the
-    // configured 60 fps stretches that into a 56.27 s video alongside the
-    // 60 s audio — visible to the user as waveform/visual drift accumulating
-    // from 0 s at the clip start to ~3.7 s at the end.
-    //
-    // Fix: derive framerate from packet count / encoded PTS span and pass
-    // that to ffmpeg's H.264 raw demuxer. Video duration then matches audio
-    // duration matches wall-clock duration.
-    //
-    // PTS span is in 100-ns units (Media Foundation's REFERENCE_TIME). For a
-    // partially-filled buffer (worker just started, <0.5 s of capture) we
-    // fall back to the configured fps since the span is too short to
-    // estimate reliably.
-    let effective_fps: f64 = if packets.len() >= 2 {
-        let first_pts = packets.first().map(|p| p.pts).unwrap_or(0);
-        let last_pts = packets.last().map(|p| p.pts).unwrap_or(0);
-        let span_secs = ((last_pts - first_pts) as f64 / 10_000_000.0).max(0.0);
-        if span_secs >= 0.5 {
-            (packets.len() as f64 / span_secs).max(1.0)
-        } else {
-            fps as f64
-        }
-    } else {
-        fps as f64
-    };
-
-    // Build FFmpeg command:
-    //   ffmpeg -y
-    //          -r EFFECTIVE_FPS -framerate EFFECTIVE_FPS -f h264 -i video.fixed.h264
-    //          [-f f32le -ar SR -ac CH -i a0.pcm  ...for each track]
-    //          -c:v copy -c:a aac -b:a 192k
-    //          -map 0:v [-map 1:a -map 2:a ...]
-    //          out.mp4
-    //
-    // Both `-r` and `-framerate` here are INPUT options (placed before -i)
-    // for the H.264 raw demuxer. Belt and suspenders:
-    //   - `-framerate` is the H.264 raw demuxer's preferred rate setting,
-    //     used when the bitstream has no SPS-VUI timing info.
-    //   - `-r` as an input option additionally instructs ffmpeg to IGNORE
-    //     timestamps stored in the file and generate at constant rate.
-    //     The bsf pass for AMD rewrites SPS to declare tick_rate=fps*2,
-    //     which the raw demuxer would otherwise treat as authoritative —
-    //     winning over `-framerate` and pinning the output to the bsf-
-    //     declared rate (observed: code requested 55.88fps but ffprobe
-    //     reported 60.00fps, duration 55.82s instead of 60s). `-r` is
-    //     documented to override that.
-    let mut args: Vec<String> = Vec::new();
-    args.push("-y".into());
-    args.push("-r".into());
-    args.push(format!("{:.4}", effective_fps));
-    args.push("-framerate".into());
-    args.push(format!("{:.4}", effective_fps));
-    args.push("-f".into());
-    args.push("h264".into());
-    args.push("-i".into());
-    args.push(mux_input_path.to_string_lossy().into_owned());
-
-    for (path, track) in &audio_paths {
-        args.push("-f".into());
-        args.push(pcm_demuxer_flag(&track.format).into());
-        args.push("-ar".into());
-        args.push(track.format.sample_rate.to_string());
-        args.push("-ac".into());
-        args.push(track.format.channels.to_string());
-        // Tell ffmpeg the channel layout for surround inputs. Without this,
-        // the AAC encoder writes a bitstream that ffmpeg's own decoder
-        // later flags as "incorrectly encoded 7.1 channel layout" (the
-        // encoder defaulted to 7.1(wide) but the source was standard
-        // 7.1 = FL FR FC LFE BL BR SL SR). Players that don't auto-recover
-        // would route the surround channels incorrectly.
-        let layout: Option<&str> = match track.format.channels {
-            1 => Some("mono"),
-            2 => Some("stereo"),
-            6 => Some("5.1"),
-            8 => Some("7.1"),
-            _ => None,
-        };
-        if let Some(l) = layout {
-            args.push("-channel_layout".into());
-            args.push(l.into());
-        }
-        args.push("-i".into());
-        args.push(path.to_string_lossy().into_owned());
-    }
-
     args.push("-c:v".into());
     args.push("copy".into());
     args.push("-map".into());
     args.push("0:v".into());
-
-    if !audio_paths.is_empty() {
-        args.push("-c:a".into());
-        args.push("aac".into());
-        // No global -b:a — bitrate is set per-stream below, scaled to the
-        // source's channel count. A flat 192k worked OK when every WASAPI
-        // endpoint was 2-channel, but Sonar (and other software mixers)
-        // expose 8-channel 7.1 virtual outputs by default. At 8 channels,
-        // 192k = 24 kbps/channel — well below AAC's transparency threshold
-        // and audibly "compressed / nulled" vs the same source captured by
-        // Sonar's own recorder.
-        for (i, (_, track)) in audio_paths.iter().enumerate() {
-            args.push("-map".into());
-            args.push(format!("{}:a", i + 1));
-            // Per-stream bitrate: max(192k, 96k * channels). Floors at 192k
-            // for stereo (unchanged from prior default); scales up cleanly
-            // for surround (576k for 5.1, 768k for 7.1). 96k/ch is enough
-            // headroom for the native ffmpeg AAC encoder to stay clean
-            // without burning bitrate the video could use instead.
-            let bitrate_kbps = std::cmp::max(192_u32, 96_u32 * track.format.channels as u32);
-            args.push(format!("-b:a:{i}"));
-            args.push(format!("{}k", bitrate_kbps));
-            // Embed the track's friendly name as MP4 stream metadata so the
-            // editor's mixer surfaces it instead of "Track 1 / Track 2".
-            // Sanitize defensively — name flows from the frontend rename UI
-            // and from WGC DisplayName, neither of which we control.
-            let safe_name = truncate_for_metadata(&track.name, 128);
-            if !safe_name.is_empty() {
-                args.push(format!("-metadata:s:a:{i}"));
-                args.push(format!("title={safe_name}"));
-            }
-        }
-    }
-
+    push_audio_outputs(&mut args, &audio_inputs);
     args.push(out_mp4.to_string_lossy().into_owned());
 
     emit_stage("muxing");
@@ -612,7 +557,170 @@ pub async fn write_and_mux(
         pcm_bytes,
         probed,
         effective_fps,
+        video_secs: timestamped
+            .as_ref()
+            .ok()
+            .map(|v| (v.end_pts - v.first_pts) as f64 / 10_000_000.0),
     })
+}
+
+/// Legacy video staging: raw Annex B H.264 (plus, for AMD, the SPS-rewrite
+/// pre-pass), with the raw demuxer forced to the buffer's effective frame
+/// rate. Only used when the timestamped MP4 can't be written. Pushes the
+/// video input args; returns `(write ms, bsf ms)`.
+async fn stage_raw_h264(
+    packets: &[VideoPacket],
+    fps: u32,
+    encoder_name: &str,
+    save_dir: &Path,
+    emit_stage: &(dyn Fn(&str) + Sync),
+    args: &mut Vec<String>,
+) -> Result<(u64, u64), String> {
+    use std::time::Instant;
+    let h264_path = save_dir.join("raw.h264");
+    let h264_start = Instant::now();
+    if let Err(e) = write_h264_raw(packets, &h264_path).await {
+        let _ = tokio::fs::remove_dir_all(save_dir).await;
+        return Err(format!("write h264: {e}"));
+    }
+    let h264_write_ms = h264_start.elapsed().as_millis() as u64;
+
+    let ffmpeg = ffmpeg_path()?;
+    // AMD's H.264 MFT writes SPS VUI timing that ffmpeg's parser reads as
+    // half rate (e.g. 30fps for 60fps), doubling the clip duration; rewrite
+    // the SPS in a pre-pass before the main mux reads it. An output bsf
+    // can't fix it — it runs after packets already carry the wrong PTS.
+    let needs_bsf = needs_bsf_pass(encoder_name);
+    let bsf_start = Instant::now();
+    let mux_input_path: PathBuf = if needs_bsf {
+        emit_stage("bsf");
+        let h264_fixed_path = save_dir.join("fixed.h264");
+        let bsf_result = {
+            let mut cmd = tokio::process::Command::new(&ffmpeg);
+            cmd.args([
+                "-y",
+                "-i",
+                h264_path.to_string_lossy().as_ref(),
+                "-c",
+                "copy",
+                "-bsf:v",
+                &format!(
+                    "h264_metadata=tick_rate={}:fixed_frame_rate_flag=1",
+                    fps * 2
+                ),
+                "-f",
+                "h264",
+                h264_fixed_path.to_string_lossy().as_ref(),
+            ]);
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+            cmd.output().await
+        };
+        match &bsf_result {
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(save_dir).await;
+                return Err(format!("ffmpeg sps-rewrite spawn ({ffmpeg:?}): {e}"));
+            }
+            Ok(out) if !out.status.success() => {
+                let _ = tokio::fs::remove_dir_all(save_dir).await;
+                return Err(format!(
+                    "ffmpeg sps-rewrite failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            _ => {}
+        }
+        h264_fixed_path
+    } else {
+        h264_path
+    };
+    let bsf_pass_ms = bsf_start.elapsed().as_millis() as u64;
+
+    // Raw H.264 has no timestamps: `-r` (input option) makes the demuxer
+    // generate them at the buffer's effective rate, overriding the
+    // bsf-declared SPS rate; `-framerate` covers streams with no VUI timing.
+    let rate = format!("{:.4}", effective_fps(packets, fps));
+    args.extend([
+        "-r".into(),
+        rate.clone(),
+        "-framerate".into(),
+        rate,
+        "-f".into(),
+        "h264".into(),
+        "-i".into(),
+        mux_input_path.to_string_lossy().into_owned(),
+    ]);
+    Ok((h264_write_ms, bsf_pass_ms))
+}
+
+/// Frames per second the buffer actually ran at: packet count over the PTS
+/// span (below the configured rate when the encoder skipped slots). Falls
+/// back to `fps` for spans too short to measure.
+fn effective_fps(packets: &[VideoPacket], fps: u32) -> f64 {
+    if packets.len() >= 2 {
+        let first_pts = packets.first().map(|p| p.pts).unwrap_or(0);
+        let last_pts = packets.last().map(|p| p.pts).unwrap_or(0);
+        let span_secs = ((last_pts - first_pts) as f64 / 10_000_000.0).max(0.0);
+        if span_secs >= 0.5 {
+            return (packets.len() as f64 / span_secs).max(1.0);
+        }
+    }
+    fps as f64
+}
+
+/// ffmpeg input args for one raw PCM track.
+fn push_pcm_input(args: &mut Vec<String>, track: &AudioTrackSnapshot, path: &Path) {
+    args.push("-f".into());
+    args.push(pcm_demuxer_flag(&track.format).into());
+    args.push("-ar".into());
+    args.push(track.format.sample_rate.to_string());
+    args.push("-ac".into());
+    args.push(track.format.channels.to_string());
+    // Tell ffmpeg the channel layout for surround inputs. Without this, the
+    // AAC encoder writes a bitstream ffmpeg's own decoder later flags as
+    // "incorrectly encoded 7.1 channel layout" (it defaulted to 7.1(wide)
+    // but the source was standard 7.1 = FL FR FC LFE BL BR SL SR).
+    let layout: Option<&str> = match track.format.channels {
+        1 => Some("mono"),
+        2 => Some("stereo"),
+        6 => Some("5.1"),
+        8 => Some("7.1"),
+        _ => None,
+    };
+    if let Some(l) = layout {
+        args.push("-channel_layout".into());
+        args.push(l.into());
+    }
+    args.push("-i".into());
+    args.push(path.to_string_lossy().into_owned());
+}
+
+/// ffmpeg output args mapping each staged PCM input (input index i + 1) to
+/// an AAC stream with a channel-scaled bitrate and its track name.
+fn push_audio_outputs(args: &mut Vec<String>, inputs: &[(PathBuf, &AudioTrackSnapshot)]) {
+    if inputs.is_empty() {
+        return;
+    }
+    args.push("-c:a".into());
+    args.push("aac".into());
+    for (i, (_, track)) in inputs.iter().enumerate() {
+        args.push("-map".into());
+        args.push(format!("{}:a", i + 1));
+        // max(192k, 96k per channel): 192k for stereo, scaling up for the
+        // 7.1 outputs software mixers like Sonar expose — a flat 192k is
+        // audibly starved at 8 channels.
+        let bitrate_kbps = std::cmp::max(192_u32, 96_u32 * track.format.channels as u32);
+        args.push(format!("-b:a:{i}"));
+        args.push(format!("{}k", bitrate_kbps));
+        // Friendly name as stream metadata so the editor's mixer shows it
+        // instead of "Track 1 / Track 2". Sanitized — it comes from the
+        // rename UI and WGC DisplayName.
+        let safe_name = truncate_for_metadata(&track.name, 128);
+        if !safe_name.is_empty() {
+            args.push(format!("-metadata:s:a:{i}"));
+            args.push(format!("title={safe_name}"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -719,5 +827,30 @@ mod tests {
         // " ", "-", quotes, punctuation are all NOT control chars — kept.
         let s = "Stream A - \"Game Audio\" #1!";
         assert_eq!(truncate_for_metadata(s, 128), s);
+    }
+
+    // ---------- audio_alignment ----------
+
+    const SEC: i64 = 10_000_000;
+
+    #[test]
+    fn audio_starting_early_is_trimmed_to_the_frame() {
+        // 434 ms early at 48 kHz stereo f32 (8 bytes/frame).
+        let (skip, pad) = audio_alignment(0, 48_000, 8, 10_000_000, SEC * 434 / 1000);
+        assert_eq!(skip, 20_832 * 8);
+        assert_eq!(pad, 0);
+    }
+
+    #[test]
+    fn audio_starting_late_is_padded_with_silence() {
+        let (skip, pad) = audio_alignment(SEC / 4, 48_000, 8, 10_000_000, 0);
+        assert_eq!(skip, 0);
+        assert_eq!(pad, 12_000 * 8);
+    }
+
+    #[test]
+    fn trim_never_exceeds_the_track() {
+        let (skip, _) = audio_alignment(0, 48_000, 8, 1_000, SEC);
+        assert_eq!(skip, 1_000);
     }
 }

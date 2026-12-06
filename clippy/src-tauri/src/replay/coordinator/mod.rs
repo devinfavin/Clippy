@@ -61,6 +61,9 @@ pub struct SaveSnapshot {
     /// needed. Empty when MF didn't expose a friendly name — the save then
     /// runs the pre-pass defensively.
     pub encoder_name: String,
+    /// Encoded frame size — the save's MP4 sample entry needs it.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Per-worker perf snapshot exported via `Coordinator::perf_snapshot`.

@@ -70,6 +70,8 @@ pub(super) fn run_monitor(
                     fps: worker.fps,
                     window_title: label.clone(),
                     encoder_name: worker.encoder_name.clone(),
+                    width: worker.enc_width,
+                    height: worker.enc_height,
                 });
                 let _ = reply.send(result);
             }

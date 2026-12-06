@@ -560,6 +560,8 @@ fn probe_once() -> &'static (clippy_lib::replay::encoder_probe::ProbeResult, Str
 struct EncodeRun {
     detail: String,
     encoder_name: String,
+    width: u32,
+    height: u32,
     /// Encoded packets as a replay worker would buffer them (SPS/PPS
     /// repeated onto keyframes that lacked them).
     packets: Vec<clippy_lib::replay::buffer::VideoPacket>,
@@ -721,6 +723,8 @@ fn run_encode_pipeline(secs: f64) -> Result<EncodeRun, String> {
         Ok(EncodeRun {
             detail,
             encoder_name: name,
+            width: enc_w,
+            height: enc_h,
             packets: out,
         })
     }
@@ -914,6 +918,8 @@ fn check_encode_pipeline() -> Result<String, String> {
             &[],
             60,
             &run.encoder_name,
+            run.width,
+            run.height,
             &out_mp4,
             None,
         ))
@@ -1019,6 +1025,10 @@ fn check_save_path() -> Result<String, String> {
             "libx264",
             "-preset",
             "ultrafast",
+            // Access-unit delimiters so the stream can be split into one
+            // packet per frame, as an encoder hands them to a replay worker.
+            "-bsf:v",
+            "h264_metadata=aud=insert",
             "-f",
             "h264",
             fixture_h264.to_string_lossy().as_ref(),
@@ -1037,14 +1047,35 @@ fn check_save_path() -> Result<String, String> {
         return Err("fixture was generated but is empty".into());
     }
 
-    // Wrap as a single VideoPacket. write_h264_raw writes the raw bytes
-    // contiguously — it doesn't parse NAL boundaries, so one big packet is
-    // fine. PTS / is_keyframe are unused downstream of write_h264_raw.
-    let packets = vec![VideoPacket {
-        data: Arc::from(h264_bytes.into_boxed_slice()),
-        pts: 0,
-        is_keyframe: true,
-    }];
+    // One packet per access unit (split at each AUD), stamped at 60 fps
+    // like a worker's buffer — the save writes them as timestamped MP4
+    // samples, so packet boundaries and PTS matter.
+    let aud_starts: Vec<usize> = h264_bytes
+        .windows(5)
+        .enumerate()
+        .filter(|(_, w)| w[..4] == [0, 0, 0, 1] && w[4] & 0x1F == 9)
+        .map(|(i, _)| i)
+        .collect();
+    if aud_starts.len() < 2 {
+        return Err(format!(
+            "fixture has {} access-unit delimiters — aud=insert didn't apply",
+            aud_starts.len()
+        ));
+    }
+    let packets: Vec<VideoPacket> = aud_starts
+        .iter()
+        .enumerate()
+        .map(|(n, &start)| {
+            let end = aud_starts.get(n + 1).copied().unwrap_or(h264_bytes.len());
+            let au = &h264_bytes[start..end];
+            let is_keyframe = clippy_lib::replay::buffer::parameter_sets(au).is_some();
+            VideoPacket {
+                data: Arc::from(au.to_vec().into_boxed_slice()),
+                pts: n as i64 * 166_667,
+                is_keyframe,
+            }
+        })
+        .collect();
 
     // Stage 2: mux to MP4 via the production save pipeline. encoder_name
     // "libx264" means the bsf gate should correctly skip the AMD-specific
@@ -1056,14 +1087,43 @@ fn check_save_path() -> Result<String, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("build tokio runtime: {e}"))?;
+    // Two audio tracks bracketing the video: one starting 0.5 s before the
+    // first frame (must be trimmed to it), one 0.25 s after (must be padded
+    // with silence back to it). 440 Hz stereo f32 at 48 kHz in 10 ms packets, like WASAPI.
+    let tone = |name: &str, start_secs: f64, secs: f64| {
+        use clippy_lib::replay::audio::{AudioFormat, AudioPacket};
+        let frames_per_packet = 480usize;
+        let packets = (0..(secs * 100.0) as usize)
+            .map(|n| {
+                let mut data = Vec::with_capacity(frames_per_packet * 8);
+                for f in 0..frames_per_packet {
+                    let t = (n * frames_per_packet + f) as f32 / 48_000.0;
+                    let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.2;
+                    data.extend_from_slice(&v.to_le_bytes());
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+                AudioPacket {
+                    data: Arc::from(data.into_boxed_slice()),
+                    pts: ((start_secs + n as f64 * 0.01) * 10_000_000.0) as i64,
+                }
+            })
+            .collect();
+        clippy_lib::replay::worker::AudioTrackSnapshot {
+            format: AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits_per_sample: 32,
+                is_float: true,
+            },
+            packets,
+            name: name.into(),
+            device_id: String::new(),
+        }
+    };
+    let audio = [tone("early", -0.5, 6.0), tone("late", 0.25, 4.0)];
     let timings = rt
         .block_on(save::write_and_mux(
-            &packets,
-            &[],
-            60,
-            "libx264",
-            &out_mp4,
-            None,
+            &packets, &audio, 60, "libx264", 320, 240, &out_mp4, None,
         ))
         .map_err(|e| format!("write_and_mux: {e}"))?;
 
@@ -1079,6 +1139,40 @@ fn check_save_path() -> Result<String, String> {
     if !(4.5..=5.5).contains(&dur) {
         return Err(format!("muxed duration {dur:.2}s outside [4.5, 5.5]"));
     }
+    // Audio aligned to the first video frame: start times and durations.
+    let probe = save::ffprobe_path().map_err(|e| format!("resolve ffprobe: {e}"))?;
+    let streams = std::process::Command::new(&probe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,start_time,duration",
+            "-of",
+            "csv=p=0",
+            out_mp4.to_string_lossy().as_ref(),
+        ])
+        .output()
+        .map_err(|e| format!("ffprobe spawn: {e}"))?;
+    let listing = String::from_utf8_lossy(&streams.stdout).to_string();
+    let audio_rows: Vec<(f64, f64)> = listing
+        .lines()
+        .filter(|l| l.starts_with("audio"))
+        .filter_map(|l| {
+            let mut f = l.split(',').skip(1);
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.05;
+    match audio_rows.as_slice() {
+        [(s0, d0), (s1, d1)] if near(*s0, 0.0) && near(*d0, 5.5) && near(*s1, 0.0) && near(*d1, 4.25) => {}
+        _ => {
+            return Err(format!(
+                "audio not aligned to the first video frame (want early: trimmed to 5.5 s, late: padded to 4.25 s, both from 0) — ffprobe: {}",
+                listing.trim().replace(['\r', '\n'], " | ")
+            ))
+        }
+    }
+
     // bsf gate correctness: libx264 must NOT trigger the pre-pass.
     if timings.bsf_pass_ms != 0 {
         return Err(format!(
@@ -1092,7 +1186,7 @@ fn check_save_path() -> Result<String, String> {
     let _ = std::fs::remove_file(&out_mp4);
 
     Ok(format!(
-        "fixture {}B → MP4 ({:.2}fps, {:.2}s, bsf=0ms, mux={}ms, probe={}ms)",
+        "fixture {}B + 2 offset audio tracks → MP4 ({:.2}fps, {:.2}s, audio aligned, bsf=0ms, mux={}ms, probe={}ms)",
         h264_size, fps, dur, timings.ffmpeg_mux_ms, timings.probe_ms
     ))
 }
