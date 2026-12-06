@@ -1,3 +1,4 @@
+pub mod aac;
 pub mod audio;
 pub mod buffer;
 pub mod capture;

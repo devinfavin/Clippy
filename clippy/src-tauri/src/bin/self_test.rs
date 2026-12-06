@@ -289,6 +289,20 @@ fn main() {
         ),
     );
 
+    // 9c. Live AAC encoding, as capture threads do it. Optional while the
+    //     ring still falls back to PCM when the encoder is unavailable.
+    let r = run("aac_encode", false, pretty, check_aac_encode);
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 10a. End-to-end encode at normal priority (before 10b raises it —
     //       GPU priority is process-wide and sticky). Required: this is the
     //       replay buffer's whole hot path.
@@ -970,18 +984,126 @@ fn check_scheduling_priority() -> Result<String, String> {
     Ok("MMCSS Capture + Audio entered; GPU scheduling priority HIGH".into())
 }
 
+/// Encode 2 s of a 440 Hz tone in 10 ms chunks (as a capture thread feeds
+/// it), check frame count and timestamp spacing, then write ADTS and have
+/// ffprobe confirm it decodes as 48 kHz stereo AAC of the right length.
+#[cfg(windows)]
+fn check_aac_encode() -> Result<String, String> {
+    use clippy_lib::replay::aac::{adts_header, AacEncoder};
+    use clippy_lib::replay::encoder::windows_impl::{mf_shutdown, mf_startup};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    mf_startup().map_err(|e| format!("MFStartup: {e}"))?;
+    let result = (|| -> Result<String, String> {
+        let mut enc = AacEncoder::new(48_000, 2)?;
+        let mut frames: Vec<(Vec<u8>, i64)> = Vec::new();
+        for n in 0..200usize {
+            let mut pcm = Vec::with_capacity(480 * 4);
+            for f in 0..480usize {
+                let t = (n * 480 + f) as f32 / 48_000.0;
+                let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
+                pcm.extend_from_slice(&v.to_le_bytes());
+                pcm.extend_from_slice(&v.to_le_bytes());
+            }
+            frames.extend(enc.encode(&pcm, n as i64 * 100_000)?);
+        }
+        if frames.len() < 85 {
+            return Err(format!("only {} AAC frames for 2 s of audio", frames.len()));
+        }
+        let first = frames[0].1;
+        let gaps: Vec<i64> = frames.windows(2).map(|w| w[1].1 - w[0].1).collect();
+        let (min_gap, max_gap) = (*gaps.iter().min().unwrap(), *gaps.iter().max().unwrap());
+        // 1024 samples at 48 kHz = 213 333 (100 ns)
+        if !(213_000..=213_700).contains(&min_gap) || !(213_000..=213_700).contains(&max_gap) {
+            return Err(format!(
+                "AAC frame spacing {min_gap}..{max_gap} (want ~213333 per 1024 samples)"
+            ));
+        }
+
+        let path = std::env::temp_dir()
+            .join("clippy-self-test")
+            .join("aac-encode.aac");
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        let mut adts = Vec::new();
+        for (f, _) in &frames {
+            adts.extend_from_slice(&adts_header(48_000, 2, f.len()).ok_or("frame too large")?);
+            adts.extend_from_slice(f);
+        }
+        std::fs::write(&path, &adts).map_err(|e| e.to_string())?;
+        let probe = clippy_lib::replay::save::ffprobe_path()?;
+        let out = std::process::Command::new(&probe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,sample_rate,channels:format=duration",
+                "-of",
+                "csv=p=0",
+                path.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .map_err(|e| format!("ffprobe spawn: {e}"))?;
+        // Encoder delay: decode and find where the tone (which starts at
+        // sample 0 of the input) actually begins in the output.
+        let ffmpeg = clippy_lib::replay::save::ffmpeg_path()?;
+        let decoded = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-i",
+                path.to_string_lossy().as_ref(),
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-",
+            ])
+            .output()
+            .map_err(|e| format!("ffmpeg decode spawn: {e}"))?;
+        let onset = decoded
+            .stdout
+            .chunks_exact(2)
+            .position(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > 1000);
+        let _ = std::fs::remove_file(&path);
+        let listing = String::from_utf8_lossy(&out.stdout).replace(['\r', '\n'], " ");
+        if !out.status.success() || !listing.contains("aac,48000,2") {
+            return Err(format!(
+                "ffprobe didn't read it as 48 kHz stereo AAC: {listing} {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let avg = frames.iter().map(|(f, _)| f.len()).sum::<usize>() / frames.len();
+        Ok(format!(
+            "{} frames for 2 s (first pts {:.1} ms), spacing {}..{} · avg {avg} B/frame (~{} kbps) · decoded tone onset at sample {:?} · ffprobe: {}",
+            frames.len(),
+            first as f64 / 10_000.0,
+            min_gap,
+            max_gap,
+            avg * 8 * 48_000 / 1024 / 1000,
+            onset,
+            listing.trim()
+        ))
+    })();
+    mf_shutdown();
+    if co.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 /// Open every active output (loopback) and input endpoint the way a replay
 /// worker does and report the format each delivers.
 #[cfg(windows)]
 fn check_audio_formats() -> Result<String, String> {
     use clippy_lib::replay::audio::{
-        enumerate_capture_devices, enumerate_render_devices, AudioCaptureHandle,
+        enumerate_capture_devices, enumerate_render_devices, AudioCaptureHandle, AudioCodec,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let epoch = Instant::now();
     let mut converted = 0;
-    let mut open: Vec<(String, AudioCaptureHandle)> = Vec::new();
+    let mut open: Vec<(String, AudioCaptureHandle, Instant)> = Vec::new();
     let mut native: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let outputs = enumerate_render_devices();
@@ -991,6 +1113,7 @@ fn check_audio_formats() -> Result<String, String> {
         .map(|d| (d, false))
         .chain(inputs.iter().map(|d| (d, true)))
     {
+        let started = Instant::now();
         let handle = if is_input {
             AudioCaptureHandle::start_input(Some(d.id.clone()), epoch, 2, None)
         } else {
@@ -1003,7 +1126,7 @@ fn check_audio_formats() -> Result<String, String> {
                     == (48_000, 2, 16, false)
                 {
                     converted += 1;
-                    open.push((d.name.clone(), h));
+                    open.push((d.name.clone(), h, started));
                 } else {
                     native.push(format!(
                         "{} ({}Hz {}ch {}-bit{})",
@@ -1020,30 +1143,33 @@ fn check_audio_formats() -> Result<String, String> {
     }
     // Let the converted streams run, then check the rate of every one that
     // delivered data (idle outputs deliver nothing in loopback — fine).
-    // Converted 48 kHz stereo 16-bit is 192 000 bytes/s.
-    let t0 = Instant::now();
+    // Each is measured against its own start time.
     std::thread::sleep(std::time::Duration::from_millis(600));
     let mut flowing = 0;
+    let mut aac_live = 0;
     let mut bad_rate: Vec<String> = Vec::new();
-    for (name, h) in &open {
+    for (name, h, started) in &open {
+        let is_aac = matches!(h.format().codec, AudioCodec::Aac { .. });
+        aac_live += is_aac as usize;
         let packets = h.snapshot().unwrap_or_default();
         if packets.len() < 10 {
             continue;
         }
         flowing += 1;
-        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
-        let span = (packets.last().unwrap().pts - packets[0].pts) as f64 / 10_000_000.0;
-        let secs = if span > 0.2 {
-            span
+        // Seconds of audio captured: AAC frames are 1024 samples; PCM is
+        // 192 000 bytes/s at the converted format.
+        let content = if is_aac {
+            packets.len() as f64 * 1024.0 / 48_000.0
         } else {
-            t0.elapsed().as_secs_f64()
+            packets.iter().map(|p| p.data.len()).sum::<usize>() as f64 / 192_000.0
         };
-        let rate = bytes as f64 / secs;
-        // Too fast means the stream isn't really what it's labelled (an
-        // unconverted 96 kHz 7.1 float stream runs 16x over). Too slow is
-        // fine: a loopback source only delivers while something renders to it.
-        if rate > 240_000.0 {
-            bad_rate.push(format!("{name}: {rate:.0} B/s"));
+        let elapsed = started.elapsed().as_secs_f64();
+        // More audio than wall-clock time means the stream isn't what it's
+        // labelled (an unconverted 96 kHz 7.1 float stream runs 16x over).
+        // Less is fine: a loopback source only delivers while something
+        // renders to it.
+        if content > elapsed * 1.25 + 0.1 {
+            bad_rate.push(format!("{name}: {content:.2}s of audio in {elapsed:.2}s"));
         }
     }
     drop(open);
@@ -1052,7 +1178,7 @@ fn check_audio_formats() -> Result<String, String> {
     }
     let total = outputs.len() + inputs.len();
     let mut detail = format!(
-        "{converted}/{total} endpoints deliver 48 kHz stereo 16-bit · {flowing} carrying data, none faster than real time"
+        "{converted}/{total} endpoints deliver 48 kHz stereo 16-bit · {aac_live} encoding AAC live · {flowing} carrying data, none faster than real time"
     );
     if !bad_rate.is_empty() {
         detail.push_str(&format!(" · unexpected byte rate: {}", bad_rate.join(", ")));
@@ -1237,13 +1363,69 @@ fn check_save_path() -> Result<String, String> {
                 channels: 2,
                 bits_per_sample: 32,
                 is_float: true,
+                codec: clippy_lib::replay::audio::AudioCodec::Pcm,
             },
             packets,
             name: name.into(),
             device_id: String::new(),
         }
     };
-    let audio = [tone("early", -0.5, 6.0), tone("late", 0.25, 4.0)];
+    // The late track goes through the live AAC encoder, as a capture
+    // thread's ring would hold it (16-bit PCM in, AAC frames out, plus the
+    // silent frame used to pad): it exercises AAC alignment, silent-frame
+    // padding and the ADTS stream copy. The early one stays PCM — the path
+    // for an endpoint that refused conversion.
+    let aac_tone = |name: &str, start_secs: f64, secs: f64| -> Result<_, String> {
+        use clippy_lib::replay::aac::AacEncoder;
+        use clippy_lib::replay::audio::{AudioCodec, AudioFormat, AudioPacket};
+        let mut enc = AacEncoder::new(48_000, 2)?;
+        let silent = AacEncoder::silent_frame(48_000, 2)?;
+        let mut packets = Vec::new();
+        for n in 0..(secs * 100.0) as usize {
+            let mut pcm = Vec::with_capacity(480 * 4);
+            for f in 0..480usize {
+                let t = (n * 480 + f) as f32 / 48_000.0;
+                let v = ((t * 440.0 * std::f32::consts::TAU).sin() * 6000.0) as i16;
+                pcm.extend_from_slice(&v.to_le_bytes());
+                pcm.extend_from_slice(&v.to_le_bytes());
+            }
+            let pts = ((start_secs + n as f64 * 0.01) * 10_000_000.0) as i64;
+            for (data, pts) in enc.encode(&pcm, pts)? {
+                packets.push(AudioPacket {
+                    data: Arc::from(data.into_boxed_slice()),
+                    pts,
+                });
+            }
+        }
+        Ok(clippy_lib::replay::worker::AudioTrackSnapshot {
+            format: AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits_per_sample: 16,
+                is_float: false,
+                codec: AudioCodec::Aac {
+                    silent_frame: Arc::from(silent.into_boxed_slice()),
+                },
+            },
+            packets,
+            name: name.into(),
+            device_id: String::new(),
+        })
+    };
+    let co = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        )
+    };
+    clippy_lib::replay::encoder::windows_impl::mf_startup()
+        .map_err(|e| format!("MFStartup: {e}"))?;
+    let late = aac_tone("late", 0.25, 4.0);
+    clippy_lib::replay::encoder::windows_impl::mf_shutdown();
+    if co.is_ok() {
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+    let audio = [tone("early", -0.5, 6.0), late?];
     let timings = rt
         .block_on(save::write_and_mux(
             &packets, &audio, 60, "libx264", 320, 240, &out_mp4, None,
@@ -1287,7 +1469,11 @@ fn check_save_path() -> Result<String, String> {
         .collect();
     let near = |a: f64, b: f64| (a - b).abs() <= 0.05;
     match audio_rows.as_slice() {
-        [(s0, d0), (s1, d1)] if near(*s0, 0.0) && near(*d0, 5.5) && near(*s1, 0.0) && near(*d1, 4.25) => {}
+        [(s0, d0), (s1, d1)]
+            if near(*s0, 0.0)
+                && near(*d0, 5.5)
+                && near(*s1, 0.0)
+                && (4.15..=4.3).contains(d1) => {}
         _ => {
             return Err(format!(
                 "audio not aligned to the first video frame (want early: trimmed to 5.5 s, late: padded to 4.25 s, both from 0) — ffprobe: {}",
@@ -1309,7 +1495,7 @@ fn check_save_path() -> Result<String, String> {
     let _ = std::fs::remove_file(&out_mp4);
 
     Ok(format!(
-        "fixture {}B + 2 offset audio tracks → MP4 ({:.2}fps, {:.2}s, audio aligned, bsf=0ms, mux={}ms, probe={}ms)",
+        "fixture {}B + offset PCM and AAC tracks → MP4 ({:.2}fps, {:.2}s, audio aligned, bsf=0ms, mux={}ms, probe={}ms)",
         h264_size, fps, dur, timings.ffmpeg_mux_ms, timings.probe_ms
     ))
 }

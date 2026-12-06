@@ -28,6 +28,20 @@ pub struct AudioDevice {
     pub kind: EndpointKind,
 }
 
+/// How a track's packets are encoded.
+#[derive(Clone, Debug, serde::Serialize)]
+pub enum AudioCodec {
+    /// Raw interleaved PCM as the format's other fields describe.
+    Pcm,
+    /// Raw AAC-LC frames (1024 samples each) encoded live from 16-bit PCM
+    /// at the format's rate and channel count (see `aac`). `silent_frame` is
+    /// one encoded frame of silence, for padding saves.
+    Aac {
+        #[serde(skip_serializing)]
+        silent_frame: Arc<[u8]>,
+    },
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AudioFormat {
     pub sample_rate: u32,
@@ -35,6 +49,7 @@ pub struct AudioFormat {
     pub bits_per_sample: u16,
     /// True when the format is 32-bit IEEE float; false for integer PCM.
     pub is_float: bool,
+    pub codec: AudioCodec,
 }
 
 #[derive(Clone)]
@@ -234,7 +249,7 @@ pub use windows_impl::AudioCaptureHandle;
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{AudioDevice, AudioFormat, AudioPacket, EndpointKind};
+    use super::{AudioCodec, AudioDevice, AudioFormat, AudioPacket, EndpointKind};
     use std::collections::VecDeque;
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::Arc;
@@ -592,7 +607,7 @@ mod windows_impl {
             CaptureSource::InputDevice(id) => init_capture(id, EndpointKind::Capture),
             CaptureSource::Process(pid) => init_process_capture(pid),
         };
-        let (audio_client, capture_client, format) = match init_result {
+        let (audio_client, capture_client, mut format) = match init_result {
             Ok(t) => t,
             Err(e) => {
                 let _ = init_tx.send(Err(e));
@@ -614,11 +629,24 @@ mod windows_impl {
             return;
         }
 
+        // Live AAC (see `aac`) for the normalized 16-bit 44.1/48 kHz mono or
+        // stereo formats; anything else — an endpoint that refused
+        // conversion — keeps raw PCM in the ring, as before.
+        let bytes_per_frame = (format.channels as u32) * (format.bits_per_sample as u32) / 8;
+        let mut aac = start_aac(&format, &label, app.as_ref());
+        // `start_aac` started MF for this thread when it returned an encoder.
+        let mf_started = aac.is_some();
+        if let Some((_, silent)) = &aac {
+            format.codec = AudioCodec::Aac {
+                silent_frame: silent.clone(),
+            };
+        }
+        let mut aac_expected: Option<i64> = None;
+
         // We own a started stream from here on; the worker commits to
         // expecting packets from us once it sees this Ok.
         let _ = init_tx.send(Ok(format.clone()));
 
-        let bytes_per_frame = (format.channels as u32) * (format.bits_per_sample as u32) / 8;
         let bytes_per_sec = format.sample_rate * bytes_per_frame;
         // Rough cap on stored bytes to bound memory: duration_secs of audio + a little slack.
         let buffer_byte_cap: usize = (bytes_per_sec as usize) * (duration_secs as usize + 1);
@@ -799,6 +827,39 @@ mod windows_impl {
 
                 let _ = unsafe { capture_client.ReleaseBuffer(frames) };
 
+                if let Some((enc, _)) = aac.as_mut() {
+                    match feed_aac(
+                        enc,
+                        &mut aac_expected,
+                        &payload,
+                        pts,
+                        bytes_per_frame,
+                        duration_secs,
+                    ) {
+                        Ok(encoded) => {
+                            for (data, pts) in encoded {
+                                current_bytes += data.len();
+                                buffer.push_back(AudioPacket {
+                                    data: data.into(),
+                                    pts,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            // Encoder broke mid-stream. Falling back to PCM
+                            // would mix codecs in one ring, so this track
+                            // stops recording — loudly.
+                            if let Some(a) = &app {
+                                crate::diag(
+                                    a,
+                                    format!("[replay] audio: {label}: AAC encode failed, track stops recording: {e}"),
+                                );
+                            }
+                            break 'main;
+                        }
+                    }
+                    continue;
+                }
                 current_bytes += payload.len();
                 buffer.push_back(AudioPacket { data: payload, pts });
                 // Trim moved to the wall-clock-driven block at the top of
@@ -812,6 +873,10 @@ mod windows_impl {
             thread::sleep(Duration::from_millis(5));
         }
 
+        drop(aac);
+        if mf_started {
+            crate::replay::encoder::windows_impl::mf_shutdown();
+        }
         unsafe {
             let _ = audio_client.Stop();
             CoUninitialize();
@@ -908,6 +973,93 @@ mod windows_impl {
         }
     }
 
+    /// Live AAC encoder (plus its silent frame) for a capture in `format`,
+    /// or `None` to keep raw PCM. Initializes MF for this thread on success.
+    fn start_aac(
+        format: &AudioFormat,
+        label: &str,
+        app: Option<&tauri::AppHandle>,
+    ) -> Option<(crate::replay::aac::AacEncoder, Arc<[u8]>)> {
+        use crate::replay::aac::AacEncoder;
+        let encodable = !format.is_float
+            && format.bits_per_sample == 16
+            && matches!(format.sample_rate, 44_100 | 48_000)
+            && matches!(format.channels, 1 | 2);
+        if !encodable {
+            return None;
+        }
+        use crate::replay::encoder::windows_impl::{mf_shutdown, mf_startup};
+        let made = mf_startup()
+            .map_err(|e| format!("MFStartup: {e}"))
+            .and_then(|()| {
+                let encoders =
+                    AacEncoder::new(format.sample_rate, format.channels).and_then(|enc| {
+                        let silent = AacEncoder::silent_frame(format.sample_rate, format.channels)?;
+                        Ok((enc, Arc::from(silent.into_boxed_slice())))
+                    });
+                if encoders.is_err() {
+                    mf_shutdown(); // balance the startup above
+                }
+                encoders
+            });
+        match made {
+            Ok(t) => Some(t),
+            Err(e) => {
+                if let Some(a) = app {
+                    crate::diag(
+                        a,
+                        format!("[replay] audio: {label}: AAC encoder unavailable ({e}) — keeping raw PCM"),
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Feed one captured PCM packet into the live encoder on its gapless
+    /// timeline (see `aac::plan_feed`): pads gaps with silence, restarts the
+    /// encoder after a gap longer than the buffer. Returns encoded frames.
+    fn feed_aac(
+        enc: &mut crate::replay::aac::AacEncoder,
+        expected: &mut Option<i64>,
+        pcm: &[u8],
+        pts: i64,
+        bytes_per_frame: u32,
+        duration_secs: u32,
+    ) -> Result<Vec<(Vec<u8>, i64)>, String> {
+        use crate::replay::aac::{plan_feed, AacEncoder, FeedPlan};
+        let rate = enc.sample_rate();
+        let per_frame = bytes_per_frame.max(1) as usize;
+        let mut out = Vec::new();
+        let mut at = match plan_feed(*expected, pts, rate, duration_secs) {
+            FeedPlan::Start => pts,
+            FeedPlan::Continuous => expected.unwrap_or(pts),
+            FeedPlan::Pad(frames) => {
+                let mut at = expected.unwrap_or(pts);
+                let mut left = frames as usize;
+                let chunk = vec![0u8; 4_800 * per_frame];
+                while left > 0 {
+                    let n = left.min(4_800);
+                    out.extend(enc.encode(&chunk[..n * per_frame], at)?);
+                    at += n as i64 * 10_000_000 / rate as i64;
+                    left -= n;
+                }
+                at
+            }
+            FeedPlan::Restart => {
+                // Fresh encoder: the old timeline is outside the buffer (or
+                // time went backwards); its frames age out of the ring, and
+                // the save fills the discontinuity with silence.
+                *enc = AacEncoder::new(rate, enc.channels())?;
+                pts
+            }
+        };
+        out.extend(enc.encode(pcm, at)?);
+        at += (pcm.len() / per_frame) as i64 * 10_000_000 / rate as i64;
+        *expected = Some(at);
+        Ok(out)
+    }
+
     /// What every capture asks WASAPI for: 48 kHz stereo 16-bit PCM.
     ///
     /// Sonar's virtual outputs run at 96 kHz 7.1 float — 3 MB/s per track
@@ -920,6 +1072,7 @@ mod windows_impl {
         channels: 2,
         bits_per_sample: 16,
         is_float: false,
+        codec: AudioCodec::Pcm,
     };
 
     pub(crate) fn capture_wave_format() -> WAVEFORMATEX {
@@ -955,6 +1108,7 @@ mod windows_impl {
             channels: base.nChannels,
             bits_per_sample: base.wBitsPerSample,
             is_float,
+            codec: AudioCodec::Pcm,
         }
     }
 

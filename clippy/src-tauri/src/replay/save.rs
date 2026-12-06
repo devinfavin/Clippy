@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::audio::AudioCodec;
 use super::buffer::VideoPacket;
 use super::worker::AudioTrackSnapshot;
 
@@ -339,15 +340,7 @@ pub async fn write_and_mux(
             if track.packets.len() >= 2 {
                 let a_first = track.packets.first().map(|p| p.pts).unwrap_or(0);
                 let a_last = track.packets.last().map(|p| p.pts).unwrap_or(0);
-                let bytes: usize = track.packets.iter().map(|p| p.data.len()).sum();
-                let bytes_per_frame =
-                    (track.format.channels as u32) * (track.format.bits_per_sample as u32) / 8;
-                let bytes_per_sec = bytes_per_frame * track.format.sample_rate;
-                let byte_dur = if bytes_per_sec > 0 {
-                    bytes as f64 / bytes_per_sec as f64
-                } else {
-                    0.0
-                };
+                let byte_dur = track_content_secs(track);
                 crate::diag(
                     app,
                     format!(
@@ -446,13 +439,48 @@ pub async fn write_and_mux(
         bsf_pass_ms = bsf_ms;
     }
 
-    // Stage each audio track as a separate raw PCM file, aligned to the
-    // video's first frame when its timestamp is known.
+    // Stage each audio track, aligned to the video's first frame when its
+    // timestamp is known: AAC tracks (live-encoded) as ADTS for a stream
+    // copy, PCM tracks (an endpoint that refused conversion) as raw PCM for
+    // ffmpeg to encode.
     let pcm_start = Instant::now();
     let mut pcm_bytes: u64 = 0;
     let mut audio_inputs: Vec<(PathBuf, &AudioTrackSnapshot)> = Vec::new();
     for (i, track) in audio_tracks.iter().enumerate() {
         if track.packets.is_empty() {
+            continue;
+        }
+        if let AudioCodec::Aac { silent_frame } = &track.format.codec {
+            let path = save_dir.join(format!("a{i}.aac"));
+            match stage_aac_track(track, silent_frame, video_t0, &path).await {
+                Ok(Some((bytes, captured, silent))) => {
+                    if let Some((app, _)) = progress {
+                        crate::diag(
+                            app,
+                            format!(
+                                "[replay] save · audio[{i}] aligned to first video frame: {captured} AAC frames + {silent} silent"
+                            ),
+                        );
+                    }
+                    pcm_bytes += bytes;
+                    args.extend([
+                        "-f".into(),
+                        "aac".into(),
+                        "-i".into(),
+                        path.to_string_lossy().into_owned(),
+                    ]);
+                    audio_inputs.push((path, track));
+                }
+                Ok(None) => {} // nothing overlaps the video
+                Err(e) => {
+                    if let Some((app, _)) = progress {
+                        crate::diag(
+                            app,
+                            format!("[replay] save · audio track {i} AAC write FAILED: {e} (track will be omitted)"),
+                        );
+                    }
+                }
+            }
             continue;
         }
         let total: u64 = track.packets.iter().map(|p| p.data.len() as u64).sum();
@@ -668,6 +696,73 @@ fn effective_fps(packets: &[VideoPacket], fps: u32) -> f64 {
     fps as f64
 }
 
+/// Write one live-encoded AAC track as ADTS, laid onto a gapless timeline
+/// from the video's first frame (`aac::align_frames`: trimmed to it, padded
+/// with silent frames when it starts later, internal gaps filled). Without a
+/// video timestamp (raw H.264 fallback) the track keeps its own start, with
+/// gaps still filled. Returns `(bytes, captured frames, silent frames)`, or
+/// `None` when nothing overlaps the video.
+async fn stage_aac_track(
+    track: &AudioTrackSnapshot,
+    silent_frame: &[u8],
+    video_t0: Option<i64>,
+    path: &Path,
+) -> std::io::Result<Option<(u64, usize, usize)>> {
+    use super::aac::{adts_header, align_frames, frame_duration, FrameRef};
+    use tokio::io::AsyncWriteExt;
+    let (rate, ch) = (track.format.sample_rate, track.format.channels);
+    let pts: Vec<i64> = track.packets.iter().map(|p| p.pts).collect();
+    let refs = align_frames(&pts, video_t0.unwrap_or(pts[0]), frame_duration(rate));
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let file = tokio::fs::File::create(path).await?;
+    let mut w = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let (mut bytes, mut captured, mut silent) = (0u64, 0usize, 0usize);
+    for r in refs {
+        let frame: &[u8] = match r {
+            FrameRef::Captured(i) => {
+                captured += 1;
+                &track.packets[i].data
+            }
+            FrameRef::Silent => {
+                silent += 1;
+                silent_frame
+            }
+        };
+        let header = adts_header(rate, ch, frame.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "AAC frame too large for ADTS",
+            )
+        })?;
+        w.write_all(&header).await?;
+        w.write_all(frame).await?;
+        bytes += (header.len() + frame.len()) as u64;
+    }
+    w.flush().await?;
+    Ok(Some((bytes, captured, silent)))
+}
+
+/// Seconds of audio a track's packets hold.
+fn track_content_secs(track: &AudioTrackSnapshot) -> f64 {
+    let f = &track.format;
+    match f.codec {
+        AudioCodec::Aac { .. } => {
+            track.packets.len() as f64 * super::aac::FRAME_SAMPLES as f64 / f.sample_rate as f64
+        }
+        AudioCodec::Pcm => {
+            let bytes: usize = track.packets.iter().map(|p| p.data.len()).sum();
+            let per_sec = f.channels as u64 * f.bits_per_sample as u64 / 8 * f.sample_rate as u64;
+            if per_sec > 0 {
+                bytes as f64 / per_sec as f64
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 /// ffmpeg input args for one raw PCM track.
 fn push_pcm_input(args: &mut Vec<String>, track: &AudioTrackSnapshot, path: &Path) {
     args.push("-f".into());
@@ -701,17 +796,23 @@ fn push_audio_outputs(args: &mut Vec<String>, inputs: &[(PathBuf, &AudioTrackSna
     if inputs.is_empty() {
         return;
     }
-    args.push("-c:a".into());
-    args.push("aac".into());
     for (i, (_, track)) in inputs.iter().enumerate() {
         args.push("-map".into());
         args.push(format!("{}:a", i + 1));
-        // max(192k, 96k per channel): 192k for stereo, scaling up for the
-        // 7.1 outputs software mixers like Sonar expose — a flat 192k is
-        // audibly starved at 8 channels.
-        let bitrate_kbps = std::cmp::max(192_u32, 96_u32 * track.format.channels as u32);
-        args.push(format!("-b:a:{i}"));
-        args.push(format!("{}k", bitrate_kbps));
+        if let AudioCodec::Aac { .. } = track.format.codec {
+            // Encoded live in the capture thread — copy as-is.
+            args.push(format!("-c:a:{i}"));
+            args.push("copy".into());
+        } else {
+            // max(192k, 96k per channel): 192k for stereo, scaling up for
+            // the surround formats an unconverted endpoint can deliver — a
+            // flat 192k is audibly starved at 8 channels.
+            let bitrate_kbps = std::cmp::max(192_u32, 96_u32 * track.format.channels as u32);
+            args.push(format!("-c:a:{i}"));
+            args.push("aac".into());
+            args.push(format!("-b:a:{i}"));
+            args.push(format!("{}k", bitrate_kbps));
+        }
         // Friendly name as stream metadata so the editor's mixer shows it
         // instead of "Track 1 / Track 2". Sanitized — it comes from the
         // rename UI and WGC DisplayName.

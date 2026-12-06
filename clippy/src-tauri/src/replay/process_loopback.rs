@@ -331,6 +331,7 @@ pub fn init_process_capture(
             channels: wave.nChannels,
             bits_per_sample: wave.wBitsPerSample,
             is_float: false,
+            codec: super::audio::AudioCodec::Pcm,
         },
     ))
 }
