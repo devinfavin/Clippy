@@ -182,6 +182,10 @@ function Editor() {
   // Surfaces replay-buffer save failures (which are otherwise console-only) so
   // an in-game save that fails reaches the user via StatusStrip.
   const [replayError, setReplayError] = useState<string | null>(null);
+  // A failed action (export, frame copy) or a validation message. Shown in
+  // the strip like an error but leaves the editor usable — only a failed
+  // load puts the phase into "error", which locks editing.
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Waveforms: one Float32Array of peak amplitudes per audio track, keyed by
   // track index. Single-track sources end up with a single entry at key 0.
@@ -253,6 +257,7 @@ function Editor() {
   // ---- file open + proxy pipeline ----
   const loadFile = useCallback(async (selected: string) => {
     const loadId = ++loadIdRef.current;
+    setNotice(null);
     const superseded = () => loadId !== loadIdRef.current;
     openStartRef.current = {
       t0: performance.now(),
@@ -958,7 +963,7 @@ function Editor() {
   const openExport = useCallback(() => {
     if (!srcPath) return;
     if (collectClips().length === 0) {
-      setPhase({ kind: "error", message: "No regions to export. Set in/out points first." });
+      setNotice("No regions to export. Set in/out points first.");
       return;
     }
     // Default mode based on what's available: stitch only makes sense for >1 clip.
@@ -972,10 +977,11 @@ function Editor() {
     if (!srcPath) return;
     const clips = collectClips();
     if (clips.length === 0) {
-      setPhase({ kind: "error", message: "No regions to export." });
+      setNotice("No regions to export.");
       return;
     }
     setExportOpen(false);
+    setNotice(null);
 
     const baseName = srcPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "clip";
     const isStitched = exportMode === "stitched" && clips.length > 1;
@@ -1024,17 +1030,11 @@ function Editor() {
       const allCropMatch = clips.every((c) => cropsEqual(c.crop, firstCrop));
       const allSpeedMatch = clips.every((c) => (c.speed ?? 1) === (clips[0].speed ?? 1));
       if (!isAudio && !allCropMatch) {
-        setPhase({
-          kind: "error",
-          message: "Stitched export needs every region to have the same crop. Set one in the Crop tab and choose Apply to all.",
-        });
+        setNotice("Stitched export needs every region to have the same crop. Set one in the Crop tab and choose Apply to all.");
         return;
       }
       if ((sized || isAudio) && !allSpeedMatch) {
-        setPhase({
-          kind: "error",
-          message: "Size-targeted or audio stitched export needs uniform speed across regions.",
-        });
+        setNotice("Size-targeted or audio stitched export needs uniform speed across regions.");
         return;
       }
 
@@ -1089,7 +1089,8 @@ function Editor() {
         setPhase({ kind: "ready" });
         setLastExport({ paths: [dest] });
       } catch (e) {
-        setPhase({ kind: "error", message: String(e) });
+        setPhase({ kind: "ready" });
+        setNotice(`Export failed: ${e}`);
       }
       return;
     }
@@ -1171,7 +1172,8 @@ function Editor() {
       setPhase({ kind: "ready" });
       setLastExport({ paths: outputPaths });
     } catch (e) {
-      setPhase({ kind: "error", message: String(e) });
+      setPhase({ kind: "ready" });
+      setNotice(`Export failed: ${e}`);
     }
   }, [srcPath, collectClips, exportMode, exportSize, exportFormat, exportPreserveTracks, exportGifResolution, info, trackMix]);
 
@@ -1232,7 +1234,7 @@ function Editor() {
         if (frameTimerRef.current) window.clearTimeout(frameTimerRef.current);
         frameTimerRef.current = window.setTimeout(clearFrameMode, 5000);
       } catch (e) {
-        setPhase({ kind: "error", message: `Couldn't copy frame: ${e}` });
+        setNotice(`Couldn't copy frame: ${e}`);
       }
       return;
     }
@@ -1250,7 +1252,7 @@ function Editor() {
       await invoke("export_frame_png", { srcPath, timeSecs: t, outputPath: dest });
       setLastExport({ paths: [dest] });
     } catch (e) {
-      setPhase({ kind: "error", message: String(e) });
+      setNotice(`Couldn't save the frame: ${e}`);
     }
   }, [srcPath, info, frameAction, clearFrameMode]);
 
@@ -1506,7 +1508,17 @@ function Editor() {
       return {
         kind: "error",
         message: phase.message,
-        onDismiss: () => setPhase({ kind: srcPath ? "ready" : "idle" }),
+        // The phase only errors when a file failed to load. With nothing
+        // playable, dismissing returns to the start screen instead of
+        // leaving the editor on "Loading…".
+        onDismiss: () => {
+          if (srcPath && proxySrc) {
+            setPhase({ kind: "ready" });
+          } else {
+            setSrcPath(null);
+            setPhase({ kind: "idle" });
+          }
+        },
       };
     }
     if (replayError) {
@@ -1515,6 +1527,9 @@ function Editor() {
         message: replayError,
         onDismiss: () => setReplayError(null),
       };
+    }
+    if (notice) {
+      return { kind: "error", message: notice, onDismiss: () => setNotice(null) };
     }
     if (phase.kind === "probing") {
       return { kind: "phase", label: "Reading file metadata…" };
@@ -1574,6 +1589,8 @@ function Editor() {
     lastExport,
     replaySavedToast,
     replayError,
+    notice,
+    proxySrc,
     loadFile,
     frameToast,
     isScrubbing,
