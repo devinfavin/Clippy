@@ -956,6 +956,63 @@ function Editor() {
     setResizingEdge(null);
   };
 
+  // Moving a whole region: drag its number tab on the timeline. Keeps the
+  // region's length, stays inside the clip, and seeks to the new start so
+  // the frame under the in point is visible while dragging.
+  const movingRef = useRef<{ regionId: string; grab: number; length: number } | null>(null);
+  const [movingRegionId, setMovingRegionId] = useState<string | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+  const movePendingTimeRef = useRef<number | null>(null);
+
+  const startRegionMove = (e: React.PointerEvent<HTMLElement>, r: Region) => {
+    if (phase.kind !== "ready" && phase.kind !== "exporting") return;
+    e.stopPropagation();
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    movingRef.current = {
+      regionId: r.id,
+      grab: timeFromPointer(e.clientX) - r.inSecs,
+      length: r.outSecs - r.inSecs,
+    };
+    setMovingRegionId(r.id);
+    setActiveRegionId(r.id);
+  };
+
+  const flushRegionMove = useCallback(() => {
+    moveRafRef.current = null;
+    const ctx = movingRef.current;
+    const t = movePendingTimeRef.current;
+    movePendingTimeRef.current = null;
+    if (!ctx || t == null) return;
+    const newIn = Math.max(0, Math.min(t - ctx.grab, duration - ctx.length));
+    setRegions((rs) =>
+      rs
+        .map((r) => (r.id === ctx.regionId ? { ...r, inSecs: newIn, outSecs: newIn + ctx.length } : r))
+        .sort((a, b) => a.inSecs - b.inSecs)
+    );
+    scrubTo(newIn);
+  }, [duration, scrubTo]);
+
+  const onRegionMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (!movingRef.current) return;
+    movePendingTimeRef.current = timeFromPointer(e.clientX);
+    if (moveRafRef.current == null) {
+      moveRafRef.current = requestAnimationFrame(flushRegionMove);
+    }
+  };
+
+  const onRegionMoveUp = (e: React.PointerEvent<HTMLElement>) => {
+    if (!movingRef.current) return;
+    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    if (moveRafRef.current != null) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+      flushRegionMove();
+    }
+    movingRef.current = null;
+    setMovingRegionId(null);
+  };
+
   // ---- export ----
   // Build the list of clips that should be exported. Uses committed regions
   // when present, otherwise falls back to the draft pair (drafts have no
@@ -1958,7 +2015,7 @@ function Editor() {
                 key={r.id}
                 className="region-band"
                 style={{ left: `${left}%`, width: `${width}%`, ["--region-color" as never]: color }}
-                title={`${regionDisplayName(r, i)}: ${fmtTime(r.inSecs)} → ${fmtTime(r.outSecs)} — drag edges to adjust`}
+                title={`${regionDisplayName(r, i)}: ${fmtTime(r.inSecs)} → ${fmtTime(r.outSecs)} — drag the number to move, the edges to resize`}
               >
                 <div
                   className={`region-edge-handle left${isResizingThis && resizingEdge?.edge === "in" ? " active" : ""}`}
@@ -1967,7 +2024,15 @@ function Editor() {
                   onPointerUp={onEdgeResizeUp}
                   onPointerCancel={onEdgeResizeUp}
                 />
-                <span className="region-band-num">{i + 1}</span>
+                <span
+                  className={`region-band-num${movingRegionId === r.id ? " moving" : ""}`}
+                  onPointerDown={(e) => startRegionMove(e, r)}
+                  onPointerMove={onRegionMove}
+                  onPointerUp={onRegionMoveUp}
+                  onPointerCancel={onRegionMoveUp}
+                >
+                  {i + 1}
+                </span>
                 <span className="region-band-dur mono" aria-hidden>
                   {fmtTime(r.outSecs - r.inSecs)}
                 </span>

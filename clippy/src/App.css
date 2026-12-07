@@ -1192,9 +1192,12 @@ kbd {
   border-radius: 0 0 var(--r-2) 0;
   line-height: 1.3;
   letter-spacing: 0.3px;
-  pointer-events: none;
   font-weight: var(--weight-semibold);
+  /* The tab is the region's move grip (drag to slide it in time). */
+  cursor: grab;
+  touch-action: none;
 }
+.region-band-num.moving { cursor: grabbing; }
 /* Inline duration: shown on hover near the right edge of each band. */
 .region-band-dur {
   position: absolute;
