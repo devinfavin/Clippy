@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { formatKeybind, type Keybinds } from "./keybinds";
 
 const SEEN_KEY = "clippy.onboarded.v1";
+/** How far the arrow sits from the bubble's right edge. */
+const ARROW_INSET = 48;
 
 /**
  * One-shot coachmark shown on first launch (per machine, via localStorage).
- * Points at the topbar's "?" button as the way to discover the deeper
- * features — colored dots → recolor, click track names → rename, etc.
+ * First launch lands on the empty state, so it introduces Clippy's two jobs
+ * — recording replays and editing clips — and points at the topbar's "?"
+ * button for everything else.
  *
  * Dismissible by clicking "Got it" or anywhere outside the bubble. Once
  * dismissed it never shows again. Resetting requires deleting the
@@ -32,6 +35,20 @@ export function OnboardingHint(props: { keybinds: Keybinds }) {
     return () => window.clearTimeout(t);
   }, [visible]);
 
+  // Where the "?" button is: the topbar's right side shifts with the
+  // Export label and the replay pill, so measure instead of hard-coding.
+  const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const place = () => {
+      const r = document.querySelector(".help-button")?.getBoundingClientRect();
+      setAnchor(r ? { x: r.left + r.width / 2, y: r.bottom } : null);
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [visible]);
+
   if (!visible) return null;
 
   const dismiss = () => {
@@ -41,6 +58,10 @@ export function OnboardingHint(props: { keybinds: Keybinds }) {
     setVisible(false);
   };
 
+  const fromRight = anchor ? window.innerWidth - anchor.x : 0;
+  const bubbleRight = anchor ? Math.max(12, fromRight - ARROW_INSET) : undefined;
+  const k = props.keybinds;
+
   return (
     <div
       className={`onboarding-overlay${shown ? " shown" : ""}`}
@@ -48,30 +69,33 @@ export function OnboardingHint(props: { keybinds: Keybinds }) {
     >
       <div
         className="onboarding-bubble"
+        style={anchor ? { top: anchor.y + 12, right: bubbleRight } : undefined}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="onboarding-arrow" aria-hidden />
+        <div
+          className="onboarding-arrow"
+          style={anchor && bubbleRight !== undefined ? { right: fromRight - bubbleRight - 7 } : undefined}
+          aria-hidden
+        />
         <div className="onboarding-title">Welcome to Clippy</div>
         <div className="onboarding-body">
-          A focused clip editing tool.
-          A few things you'd probably miss otherwise:
+          Clippy does two things:
           <ul>
             <li>
-              <b>Drag a video</b> onto the window to open it — or use{" "}
-              <kbd>{formatKeybind(props.keybinds.openFile)}</kbd>.
+              <b>Records replays.</b> Turn on the replay buffer in{" "}
+              <b>Settings → Replay buffer</b>, play a tracked game, and press{" "}
+              <kbd>{formatKeybind(k.saveReplay)}</kbd> to save the last few
+              minutes.
             </li>
             <li>
-              The rail on the right has <b>Audio / Regions / Crop</b> tabs.
-              In <b>Regions</b>, double-click a region's name to rename it,
-              or click the colored swatch to recolor.
+              <b>Edits clips.</b> Drag a video onto the window or press{" "}
+              <kbd>{formatKeybind(k.openFile)}</kbd>, mark regions with{" "}
+              <kbd>{formatKeybind(k.setIn)}</kbd> / <kbd>{formatKeybind(k.setOut)}</kbd>,
+              then export.
             </li>
             <li>
-              In <b>Audio</b>, double-click a track name to rename it and
-              click its colored dot to recolor.
-            </li>
-            <li>
-              Hit the <b>?</b> in the topbar any time for the full tips list,
-              or the <b>gear</b> next to it for Settings.
+              The <b>?</b> button has every tip and shortcut; the gear next to
+              it opens Settings.
             </li>
           </ul>
         </div>

@@ -3149,17 +3149,18 @@ button.btn-armed {
   background: rgba(0, 0, 0, 0.32);
   backdrop-filter: blur(2px);
   -webkit-backdrop-filter: blur(2px);
-  display: flex;
-  justify-content: flex-end;
-  padding: 60px 20px 0 0;
   opacity: 0;
   transition: opacity var(--motion-base) var(--ease-out);
   cursor: pointer;
 }
 .onboarding-overlay.shown { opacity: 1; }
 
+/* Placed under the "?" button by OnboardingHint; these are the fallback
+   coordinates if the button can't be measured. */
 .onboarding-bubble {
-  position: relative;
+  position: absolute;
+  top: 60px;
+  right: 20px;
   background: var(--panel);
   border: 1px solid var(--border-2);
   border-radius: var(--radius-3);
@@ -3176,7 +3177,7 @@ button.btn-armed {
   transform: translateY(0);
   opacity: 1;
 }
-/* Little triangle pointing up at the help button. */
+/* Little triangle pointing up at the help button (offset set inline). */
 .onboarding-arrow {
   position: absolute;
   top: -8px;
