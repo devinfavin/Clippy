@@ -1,6 +1,6 @@
 [package]
 name = "clippy"
-version = "0.6.0"
+version = "0.7.0"
 description = "Video clip editor"
 authors = ["devin"]
 edition = "2021"
