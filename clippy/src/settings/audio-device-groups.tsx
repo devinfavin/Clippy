@@ -84,6 +84,8 @@ export function AudioDeviceGroups(props: {
   devices: AudioDevice[];
   selectedIds: Set<string>;
   audioNames: Record<string, string>;
+  /** The name each device's track gets when not renamed. */
+  defaultNames: Record<string, string>;
   isRunning: boolean;
   onToggle: (id: string) => void;
   onRename: (id: string, name: string) => void;
@@ -176,7 +178,7 @@ export function AudioDeviceGroups(props: {
                           <input
                             type="text"
                             className="settings-audio-name"
-                            placeholder="e.g. Game"
+                            placeholder={props.defaultNames[d.id] || "Track name"}
                             value={props.audioNames[d.id] ?? ""}
                             onChange={(e) => props.onRename(d.id, e.target.value)}
                             disabled={props.isRunning}

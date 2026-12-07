@@ -1,5 +1,6 @@
 import type { CaptureMode, EncoderPref, ResolutionKind, SaveBehavior } from "./replay-types";
 import { CHANNELS, channelSpecs, type ChannelSpec, type Route, type Routes } from "./app-channels";
+import { deviceTrackNames } from "./audio-tracks";
 
 export const LS = {
   duration: "clippy-replay-duration-secs",
@@ -146,17 +147,24 @@ export function getReplayStartArgs(): Record<string, unknown> {
   const monitorHwnd = localStorage.getItem(LS.monitor) ?? "";
   const audioDeviceIds = lsArr(LS.audioIds);
   const audioNamesMap = lsMap(LS.audioNames);
-  // Parallel array matching audioDeviceIds order — empty string means
-  // "no custom name" so the worker uses a sensible default.
-  const audioDeviceNames = audioDeviceIds.map((id) => audioNamesMap[id] ?? "");
   const audioInputDeviceIds = lsArr(LS.inputIds);
   const audioInputNamesMap = lsMap(LS.inputNames);
-  const audioInputDeviceNames = audioInputDeviceIds.map((id) => audioInputNamesMap[id] ?? "");
   // Windows' own device names, parallel to the ID lists ("" = unknown), so a
   // worker can re-find a device whose endpoint ID changed (driver reinstall).
   const osNames = lsMap(LS.deviceOsNames);
   const audioDeviceOsNames = audioDeviceIds.map((id) => osNames[id] ?? "");
   const audioInputDeviceOsNames = audioInputDeviceIds.map((id) => osNames[id] ?? "");
+  // Track names, parallel to the ID lists: the user's name, else a short
+  // one ("Sonar Chat"); "" (Windows' name unknown) lets the worker use the
+  // system name.
+  const audioDeviceNames = deviceTrackNames(
+    audioDeviceIds.map((id, i) => ({ osName: audioDeviceOsNames[i], custom: audioNamesMap[id] })),
+    "render"
+  );
+  const audioInputDeviceNames = deviceTrackNames(
+    audioInputDeviceIds.map((id, i) => ({ osName: audioInputDeviceOsNames[i], custom: audioInputNamesMap[id] })),
+    "capture"
+  );
   const useProcessLoopback = lsBool(LS.processLoopback, true);
   const bitrateKbps = lsNum(LS.bitrate, 25_000);
   const encoderPreference = (localStorage.getItem(LS.encoderPref) as EncoderPref) ?? "auto";

@@ -13,6 +13,8 @@
  */
 
 export const CHANNELS = ["Game", "Chat", "Media", "Aux"] as const;
+/** The channel whose apps join the game's own track (backend GAME_CHANNEL). */
+export const GAME_ROUTE = "Game" as const;
 export type Channel = (typeof CHANNELS)[number];
 export type Route = Channel | "none";
 /** Explicit routing choices, keyed by lowercased exe name. */
@@ -106,7 +108,7 @@ export function routeOf(
   tracked: ReadonlySet<string> = NO_GAMES
 ): Route {
   const key = exe.toLowerCase();
-  if (tracked.has(key)) return "Game";
+  if (tracked.has(key)) return GAME_ROUTE;
   return routes[key] ?? DEFAULT_ROUTES[key] ?? "none";
 }
 

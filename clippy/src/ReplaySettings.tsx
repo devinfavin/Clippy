@@ -6,8 +6,11 @@ import { useReplayStatus, isReplayRunning } from "./useReplayState";
 import { logErr } from "./logErr";
 import { AudioDeviceGroups, MissingDevices } from "./settings/audio-device-groups";
 import { AppChannelList } from "./settings/app-channel-list";
+import { deviceTrackNames, planTracks } from "./settings/audio-tracks";
+import { TracksPreview } from "./settings/tracks-preview";
 import type { ReplaySection } from "./settings";
 import {
+  appLabel,
   channelSpecs,
   exeName,
   setRoute,
@@ -455,6 +458,32 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
         : [...selectedInputIds].filter((id) => !inputDevices.some((d) => d.id === id)),
     [inputDevices, selectedInputIds]
   );
+  // Track names a save will give each selected device: the user's name, else
+  // a short one ("Sonar Chat", "Yeti Classic"). The defaults (without the
+  // user's names) are the rename fields' placeholders.
+  const deviceNames = useCallback(
+    (ids: string[], devices: AudioDevice[], custom: Record<string, string>, kind: "render" | "capture") => {
+      const entries = ids.map((id) => ({
+        osName: devices.find((d) => d.id === id)?.name ?? deviceOsNames[id] ?? "",
+        custom: custom[id],
+      }));
+      const named = deviceTrackNames(entries, kind);
+      const defaults = deviceTrackNames(entries.map((e) => ({ osName: e.osName })), kind);
+      return {
+        names: ids.map((_, i) => named[i]),
+        defaults: Object.fromEntries(ids.map((id, i) => [id, defaults[i]])) as Record<string, string>,
+      };
+    },
+    [deviceOsNames]
+  );
+  const outputNames = useMemo(
+    () => deviceNames([...selectedAudioIds], audioDevices, audioNames, "render"),
+    [deviceNames, selectedAudioIds, audioDevices, audioNames]
+  );
+  const inputTrackNames = useMemo(
+    () => deviceNames([...selectedInputIds], inputDevices, inputNames, "capture"),
+    [deviceNames, selectedInputIds, inputDevices, inputNames]
+  );
   const missingLabel = (names: Record<string, string>) => (id: string) =>
     names[id] || deviceOsNames[id] || "Unknown device";
 
@@ -518,6 +547,22 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
   // Tracked games are always on Game; drop any older override on them so
   // the persisted routes (which auto-start reads) agree with the list.
   const trackedExes = useMemo(() => new Set(games.map(exeName)), [games]);
+  const trackPlan = useMemo(
+    () =>
+      planTracks({
+        perWindow: captureMode === "perWindow",
+        gameOnly: useProcessLoopback,
+        channels: appChannelsOn ? channelSpecs(appRoutes, trackedExes) : [],
+        outputs: outputNames.names,
+        inputs: inputTrackNames.names,
+        appLabel,
+        // Name what's running first, then the user's own routes, then
+        // defaults for apps that may not even be installed.
+        rank: (exe) =>
+          audioApps.some((a) => a.exe.toLowerCase() === exe) ? 0 : exe in appRoutes ? 1 : 2,
+      }),
+    [captureMode, useProcessLoopback, appChannelsOn, appRoutes, trackedExes, outputNames, inputTrackNames, audioApps]
+  );
   useEffect(() => {
     setAppRoutes((prev) => withoutTracked(prev, trackedExes));
   }, [trackedExes]);
@@ -777,18 +822,22 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
 
       {section === "audio" && (
       <div className="settings-section-stack">
-        <label className="settings-checkbox">
-          <input
-            type="checkbox"
-            checked={useProcessLoopback}
-            onChange={(e) => setUseProcessLoopback(e.target.checked)}
-            disabled={isRunning}
-          />
-          <span>
-            Try to capture only the focused game's audio
-            <span className="settings-aux"> (Process Loopback, Win11 22H2+; falls back to system audio if unavailable)</span>
-          </span>
-        </label>
+        <SettingsLabel>Tracks in your clips</SettingsLabel>
+        <TracksPreview {...trackPlan} />
+
+        <SettingsLabel>Game</SettingsLabel>
+        <SettingsGroup>
+          <SettingsRow
+            title="Record only the game's sound"
+            subtitle="The Game track holds just the game you're playing, nothing else on your PC (Windows 11 22H2+). Off, the game is only in your output device tracks."
+          >
+            <Toggle
+              value={useProcessLoopback}
+              onChange={setUseProcessLoopback}
+              ariaLabel="Record only the game's sound"
+            />
+          </SettingsRow>
+        </SettingsGroup>
 
         <SettingsLabel>App channels</SettingsLabel>
         <p className="settings-section-blurb">
@@ -824,6 +873,7 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
             devices={audioDevices}
             selectedIds={selectedAudioIds}
             audioNames={audioNames}
+            defaultNames={outputNames.defaults}
             isRunning={isRunning}
             onToggle={toggleAudioDevice}
             onRename={setAudioName}
@@ -870,7 +920,7 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
                           <input
                             type="text"
                             className="settings-text settings-audio-name"
-                            placeholder="e.g. Mic"
+                            placeholder={inputTrackNames.defaults[d.id] || "Track name"}
                             value={inputNames[d.id] ?? ""}
                             onChange={(e) => setInputName(d.id, e.target.value)}
                             disabled={isRunning}
