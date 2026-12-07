@@ -439,7 +439,113 @@ kbd {
   border-top: 1px solid var(--border);
 }
 .timeline-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
   padding: var(--s-3) var(--s-4) 0;
+}
+.timeline-row > .timeline { flex: 1; min-width: 0; }
+
+/* The bar between the player and the timeline: drag to trade height,
+   double-click to split or merge the audio lanes. Straddles the bottom
+   zone's top border. */
+.editor-divider {
+  position: relative;
+  z-index: 5;
+  flex-shrink: 0;
+  height: 10px;
+  margin: -5px 0;
+  cursor: row-resize;
+  touch-action: none;
+  outline: none;
+}
+.editor-divider::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 40px;
+  height: 4px;
+  border-radius: 2px;
+  transform: translate(-50%, -50%);
+  background: var(--border-strong);
+  transition: background var(--t-fast), width var(--t-fast);
+}
+.editor-divider:hover::after,
+.editor-divider:focus-visible::after { width: 56px; background: var(--text-tertiary); }
+.editor-divider.is-dragging::after { width: 56px; background: var(--accent); }
+
+/* Audio lanes: one per track inside the timeline, names + mutes beside. */
+.lane-heads {
+  width: 132px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.lane-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 0;
+  padding: 0 4px 0 10px;
+  font-size: var(--fs-micro);
+}
+.lane-head + .lane-head { border-top: 1px solid var(--border-subtle); }
+.lane-head.is-folded { flex: 1; }
+.lane-head-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+.lane-head-dot.is-muted { opacity: 0.3; }
+.lane-head-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+.lane-head-name.is-muted { color: var(--text-tertiary); }
+.lane-head-dots { display: flex; gap: 3px; margin-right: 6px; }
+.lane-mute {
+  width: 26px;
+  height: 24px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-tertiary);
+}
+.lane-mute:hover:not(:disabled) { background: var(--bg-elevated); color: var(--text-primary); }
+.lane-mute.is-on { color: var(--status-bad); background: color-mix(in oklch, var(--status-bad) 14%, transparent); }
+.wave-lane {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+.wave-lane.is-folded { top: 0; bottom: 0; }
+.wave-lane + .wave-lane { border-top: 1px solid var(--border-subtle); }
+.timeline-inner.is-split::before { display: none; }
+.timeline-inner.is-split .wave-lane::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--border);
+  opacity: 0.6;
 }
 
 /* ---------------------------------------------------------- *

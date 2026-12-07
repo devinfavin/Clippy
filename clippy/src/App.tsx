@@ -68,7 +68,7 @@ import { useBackendPrefsPush } from "./hooks/use-backend-prefs-push";
 import { useReplayAutoStart } from "./hooks/use-replay-auto-start";
 import { useReplayHotkeyPush } from "./hooks/use-replay-hotkey-push";
 import { useReplaySavedToast } from "./hooks/use-replay-saved-toast";
-import { useWaveformDraw } from "./hooks/use-waveform-draw";
+import { useTimelineResize } from "./hooks/use-timeline-resize";
 import { HintKbd } from "./components/HintKbd";
 import { WindowControls } from "./components/WindowControls";
 import { EditorRail, type RailTab } from "./components/EditorRail";
@@ -76,6 +76,7 @@ import { RegionsPanel } from "./components/RegionsPanel";
 import { CropPanel } from "./components/CropPanel";
 import { ClipsLibrary } from "./components/ClipsLibrary";
 import { Sidebar } from "./components/Sidebar";
+import { LaneHeads, WaveLanes } from "./components/TrackLanes";
 import { useClips } from "./components/use-clips";
 import type { ClipFilter } from "./components/clips";
 import "./App.css";
@@ -215,7 +216,7 @@ function Editor() {
   // track index. Single-track sources end up with a single entry at key 0.
   const [waveforms, setWaveforms] = useState<Map<number, Float32Array>>(new Map());
   const waveformIdRef = useRef(0);
-  const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
   // Time-to-first-frame for the diag log: stamped when loadFile starts,
   // consumed by the video's first `loadeddata` for that source.
   const openStartRef = useRef<{ t0: number; name: string } | null>(null);
@@ -1563,20 +1564,13 @@ function Editor() {
     }
   };
 
-  useWaveformDraw({
-    canvasRef: waveCanvasRef,
-    containerRef: timelineRef,
-    waveforms,
-    regions,
-    trackMix,
-    trackColors,
-    duration,
-    // Per-track colored envelope on the timeline so the user can see at a
-    // glance which track is doing what — and the gaps between the 2 px
-    // bars let the keyframe ticks underneath stay legible. Mixed-neutral
-    // mode is still available via the hook for surfaces that don't want
-    // the per-track palette.
-    mode: "tracks",
+  // The bar between the player and the timeline, and the audio lanes the
+  // timeline's height allows.
+  const timelineSize = useTimelineResize({
+    tracks: info?.audio_tracks.length ?? 0,
+    enabled: !libraryVisible,
+    stageRef: stageWrapRef,
+    timelineRef,
   });
   useKeyframeDraw({
     canvasRef: keyframeCanvasRef,
@@ -1900,7 +1894,7 @@ function Editor() {
       )}
       {!(srcPath == null && phase.kind === "idle") && (
       <div className={`editor-shell${libraryOpen ? " is-hidden" : ""}`}>
-      <div className="stage-wrap">
+      <div className="stage-wrap" ref={stageWrapRef}>
       <main className="stage">
         <div className="video-card">
         {proxySrc ? (
@@ -2061,24 +2055,52 @@ function Editor() {
       />
       </div>
 
+      <div
+        className={`editor-divider${timelineSize.dragging ? " is-dragging" : ""}`}
+        {...timelineSize.dividerProps}
+      />
+
       {/* Bottom zone — full-width timeline, then the transport row (time,
           playback, status, marks), then the shortcut hints. */}
       <section className="shell-bottom">
       {/* Full-width timeline: the main surface for trimming, so it no longer
           competes with the transport controls for width. */}
       <section className="timeline-row">
+        {info && (
+          <LaneHeads
+            split={timelineSize.split}
+            laneH={timelineSize.laneH}
+            height={timelineSize.height}
+            tracks={info.audio_tracks}
+            trackNames={trackNames}
+            trackColors={trackColors}
+            mix={editMix}
+            onMixChange={setEffectiveMix}
+            regionLabel={audioEditRegion ? regionDisplayName(audioEditRegion, audioEditRegionIndex) : null}
+          />
+        )}
         <section
           className="timeline"
           ref={timelineRef}
+          style={{ height: timelineSize.height }}
           onPointerDown={onTimelinePointerDown}
           onPointerMove={onTimelinePointerMove}
           onPointerUp={onTimelinePointerUp}
           onPointerCancel={onTimelinePointerUp}
           onPointerLeave={onTimelinePointerLeave}
         >
-          <div className="timeline-inner">
+          <div className={`timeline-inner${timelineSize.split ? " is-split" : ""}`}>
           <canvas ref={keyframeCanvasRef} className="keyframes" />
-          <canvas ref={waveCanvasRef} className="waveform" />
+          <WaveLanes
+            split={timelineSize.split}
+            laneH={timelineSize.laneH}
+            tracks={info?.audio_tracks ?? []}
+            waveforms={waveforms}
+            regions={regions}
+            trackMix={trackMix}
+            trackColors={trackColors}
+            duration={duration}
+          />
           {/* committed regions (one band per region; edges are draggable) */}
           {regions.map((r, i) => {
             if (duration <= 0) return null;
