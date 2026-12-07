@@ -2202,6 +2202,7 @@ button.btn-armed {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-shrink: 0;
   padding: var(--s-3) var(--s-4);
   border-bottom: 1px solid var(--border);
 }
@@ -2241,6 +2242,7 @@ button.btn-armed {
 .modal-footer {
   display: flex;
   justify-content: space-between;
+  flex-shrink: 0;
   padding: var(--s-3) var(--s-4);
   border-top: 1px solid var(--border);
   gap: var(--s-2);
@@ -2843,6 +2845,10 @@ button.btn-armed {
   display: flex;
   flex-direction: column;
   gap: var(--s-4);
+  /* Scroll inside the modal's max-height so Cancel / Export stay on
+     screen; at 1280×800 the full option set is taller than the window. */
+  overflow-y: auto;
+  min-height: 0;
 }
 .export-section { display: flex; flex-direction: column; gap: var(--s-2); }
 /* Legacy .export-section-label was an h3-ish sub-header; the retrofit uses
