@@ -621,8 +621,8 @@ export function OverlayApp() {
 
       {phase.kind === "done" && (
         <div className="overlay-actions" ref={actionsRef}>
-          <button className="overlay-btn" onClick={() => reveal(phase.path)} title="Open the save folder">
-            <OverlayIconFolder /> Open
+          <button className="overlay-btn" onClick={() => reveal(phase.path)} title="Show the clip in its folder">
+            <OverlayIconFolder /> Show in folder
           </button>
           <button
             className="overlay-btn-primary"

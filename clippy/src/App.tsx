@@ -1026,7 +1026,7 @@ function Editor() {
       if (!isAudio && !allCropMatch) {
         setPhase({
           kind: "error",
-          message: "Stitched export requires every region to have the same crop. Use the ✂ button → Apply to all.",
+          message: "Stitched export needs every region to have the same crop. Set one in the Crop tab and choose Apply to all.",
         });
         return;
       }

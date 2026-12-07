@@ -239,13 +239,13 @@ export function newRegionId(): string {
 
 export type SizeLimit =
   | { kind: "none" }
-  | { kind: "mb"; mb: number; label: string };
+  | { kind: "mb"; mb: number; label: string; /** What the cap fits under. */ fits: string };
 
 export const SIZE_PRESETS: SizeLimit[] = [
   { kind: "none" },
-  { kind: "mb", mb: 10, label: "10 MB" },
-  { kind: "mb", mb: 50, label: "50 MB" },
-  { kind: "mb", mb: 500, label: "500 MB" },
+  { kind: "mb", mb: 10, label: "10 MB", fits: "Discord" },
+  { kind: "mb", mb: 50, label: "50 MB", fits: "Nitro Basic" },
+  { kind: "mb", mb: 500, label: "500 MB", fits: "Nitro" },
 ];
 
 export type ExportMode = "separate" | "stitched";

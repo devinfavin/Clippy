@@ -48,7 +48,7 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   export: "Export selection",
   loopRegion: "Loop current region",
   cropRegion: "Crop current region",
-  saveFrame: "Save current frame as PNG",
+  saveFrame: "Copy current frame",
   saveReplay: "Save replay buffer",
   jumpRegion1: "Jump to region 1",
   jumpRegion2: "Jump to region 2",

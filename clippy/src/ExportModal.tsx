@@ -187,7 +187,7 @@ export function ExportModal(props: {
             options={[
               { value: "mp4", label: "MP4", sub: "video" },
               { value: "mp3", label: "MP3", sub: "audio · 192k" },
-              { value: "gif", label: "GIF", sub: "silent · 15fps · 480px" },
+              { value: "gif", label: "GIF", sub: "silent · 15fps" },
             ]}
           />
 
@@ -216,8 +216,8 @@ export function ExportModal(props: {
               />
               {cropMismatch && (
                 <div className="estimate-warning">
-                  ⚠ Stitched needs every region to share the same crop. Use the
-                  ✂ button on a region and choose <em>Apply to all</em>.
+                  ⚠ Stitched needs every region to share the same crop. Set one
+                  in the Crop tab and choose <em>Apply to all</em>.
                 </div>
               )}
             </>
@@ -236,8 +236,7 @@ export function ExportModal(props: {
                 value: preset,
                 label:
                   preset.kind === "none" ? "No limit" : preset.label,
-                sub:
-                  preset.kind === "none" ? "source quality" : "discord-friendly",
+                sub: preset.kind === "none" ? "source quality" : preset.fits,
               }))}
             />
           )}

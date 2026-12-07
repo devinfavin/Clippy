@@ -74,7 +74,7 @@ export function AudioPanel(props: Props) {
           }
           title={
             contextColor
-              ? "Editing this region's mix override — auto-follows the playhead."
+              ? "Editing this region's own mix: the selected region, or the one under the playhead when none is selected."
               : "Editing the source default mix."
           }
         >

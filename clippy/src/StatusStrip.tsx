@@ -123,7 +123,7 @@ function StatusContentView({ content }: { content: StatusContent }) {
     case "frame-copied":
       return (
         <Row tone="success" icon={SVG.check}
-             text="Frame copied to clipboard — click Save Frame again to write a PNG"
+             text="Frame copied to clipboard — click Save as PNG… to also write a file"
              actions={[{ label: SVG.close, onClick: content.onDismiss, title: "Dismiss" }]} />
       );
     case "export-done":
