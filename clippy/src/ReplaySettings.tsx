@@ -794,10 +794,12 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
         <SettingsGroup>
           <SettingsRow
             title="Show overlay on save"
-            subtitle="Bottom-corner toast over the game while the save flushes."
+            subtitle="A notice over your game while the replay is written, with buttons to open it."
           >
             <Toggle value={overlayEnabled} onChange={setOverlayEnabled} />
           </SettingsRow>
+          {/* The rest only matters while the overlay is on. */}
+          {overlayEnabled && (<>
           <SettingsRow title="Position">
             <SelectField
               value={overlayPosition}
@@ -848,11 +850,12 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
               step={5}
               value={overlayVolume}
               onChange={(e) => setOverlayVolume(parseInt(e.target.value, 10))}
-              disabled={!overlayEnabled || (!overlaySuccessSound && !overlayFailureSound)}
+              disabled={!overlaySuccessSound && !overlayFailureSound}
               className="replay-volume-slider"
             />
             <span className="mono s-row-stat">{overlayVolume}%</span>
           </SettingsRow>
+          </>)}
         </SettingsGroup>
       </div>
       )}

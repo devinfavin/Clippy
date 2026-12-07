@@ -296,11 +296,13 @@ export function OverlayApp() {
     let cancelled = false;
 
     (async () => {
-      const settings = readOverlaySettings();
-      if (!settings.enabled) return; // overlay disabled; never show.
+      // Always listen; "Show overlay on save" is read per event (the settings
+      // live in localStorage, shared with the main window), so turning it on
+      // or off applies to the next save without restarting the app.
+      const off = () => !readOverlaySettings().enabled;
 
       const onStarted = await listen<SaveStarted>("replay://save-started", (e) => {
-        if (cancelled) return;
+        if (cancelled || off()) return;
         clearTimer();
         setPhase({
           kind: "started",
@@ -315,7 +317,7 @@ export function OverlayApp() {
       unlisteners.push(onStarted);
 
       const onProgress = await listen<SaveProgress>("replay://save-progress", (e) => {
-        if (cancelled) return;
+        if (cancelled || off()) return;
         setPhase((prev) => {
           // Ignore progress for a save we didn't see start (window opened
           // mid-save — shouldn't normally happen but be defensive).
@@ -340,7 +342,7 @@ export function OverlayApp() {
       unlisteners.push(onProgress);
 
       const onSaved = await listen<Saved>("replay://saved", (e) => {
-        if (cancelled) return;
+        if (cancelled || off()) return;
         setPhase({
           kind: "done",
           id: e.payload.id,
@@ -365,7 +367,7 @@ export function OverlayApp() {
       unlisteners.push(onSaved);
 
       const onError = await listen<SaveError>("replay://save-error", (e) => {
-        if (cancelled) return;
+        if (cancelled || off()) return;
         setPhase({
           kind: "error",
           id: e.payload.id,
@@ -389,7 +391,7 @@ export function OverlayApp() {
       const onSpawnFailed = await listen<SpawnFailed>(
         "replay://spawn-failed",
         (e) => {
-          if (cancelled) return;
+          if (cancelled || off()) return;
           setPhase({
             kind: "spawn-error",
             id: e.payload.id,
