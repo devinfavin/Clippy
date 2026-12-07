@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import type { CaptureMode, EncoderPref, ResolutionKind, SaveBehavior } from "./replay-types";
 import { CHANNELS, channelSpecs, type ChannelSpec, type Route, type Routes } from "./app-channels";
 import { deviceTrackNames } from "./audio-tracks";
@@ -208,4 +209,35 @@ export function getReplayStartArgs(): Record<string, unknown> {
     args.captureMode = { kind: "perWindow" };
   }
   return args;
+}
+
+// The running buffer's settings, minus what applies live (app channels,
+// device track names — renames reach saves through replay_set_audio_names).
+// null while stopped or unknown.
+let startedWith: string | null = null;
+
+function restartSignature(args: Record<string, unknown>): string {
+  const rest = { ...args };
+  delete rest.appChannels;
+  delete rest.audioDeviceNames;
+  delete rest.audioInputDeviceNames;
+  return JSON.stringify(rest);
+}
+
+/** Start the replay buffer with the saved settings and remember them, so
+ *  Settings can tell when a change only applies after a restart. */
+export async function startReplay(): Promise<void> {
+  const args = getReplayStartArgs();
+  await invoke("replay_start", args);
+  startedWith = restartSignature(args);
+}
+
+export async function stopReplay(): Promise<void> {
+  await invoke("replay_stop");
+  startedWith = null;
+}
+
+/** Whether the running buffer's settings differ from the saved ones. */
+export function replayNeedsRestart(): boolean {
+  return startedWith != null && startedWith !== restartSignature(getReplayStartArgs());
 }

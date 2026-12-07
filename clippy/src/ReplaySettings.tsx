@@ -28,7 +28,9 @@ import {
   LS,
   OVERLAY_DEFAULTS,
   getAutoStart,
-  getReplayStartArgs,
+  replayNeedsRestart,
+  startReplay,
+  stopReplay,
   getSaveBehavior,
   lsArr,
   lsBool,
@@ -350,7 +352,7 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
       }
       // localStorage was already updated by the persistence effects above,
       // so the helper sees the latest user choices.
-      await invoke("replay_start", getReplayStartArgs());
+      await startReplay();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -362,7 +364,27 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
     setError(null);
     setBusy(true);
     try {
-      await invoke("replay_stop");
+      await stopReplay();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  // Most settings reach the buffer only when it starts. Rather than lock
+  // them while it runs, say so and offer the restart. Checked after every
+  // render, once the persistence effects above have written the change.
+  const [restartNeeded, setRestartNeeded] = useState(false);
+  useEffect(() => {
+    setRestartNeeded(isRunning && replayNeedsRestart());
+  });
+  const restart = useCallback(async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      await stopReplay();
+      await startReplay();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -610,6 +632,21 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
         <h3 className="settings-tab-pane-title">{SECTION_HEADERS[section].title}</h3>
         <p className="settings-tab-pane-blurb">{SECTION_HEADERS[section].blurb}</p>
       </header>
+
+      {restartNeeded && (
+        <StatusCard tone="warn">
+          <div className="replay-buffer-status-text">
+            <div className="replay-buffer-status-title">Restart the buffer to apply your changes</div>
+            <div className="replay-buffer-status-sub">
+              It's still recording with the settings it started with. Restarting clears what's
+              buffered so far.
+            </div>
+          </div>
+          <button className="btn primary" onClick={restart} disabled={busy}>
+            {busy ? "…" : "Restart now"}
+          </button>
+        </StatusCard>
+      )}
 
       {section === "replay" && (<>
       {/* Big status / start-stop card at the top — answers "is it running?"
@@ -874,7 +911,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
             selectedIds={selectedAudioIds}
             audioNames={audioNames}
             defaultNames={outputNames.defaults}
-            isRunning={isRunning}
             onToggle={toggleAudioDevice}
             onRename={setAudioName}
           />
@@ -882,7 +918,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
         <MissingDevices
           ids={missingAudio}
           label={missingLabel(audioNames)}
-          isRunning={isRunning}
           onToggle={toggleAudioDevice}
         />
         {selectedAudioIds.size === 0 && (
@@ -910,7 +945,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
                           type="checkbox"
                           checked={checked}
                           onChange={() => toggleInputDevice(d.id)}
-                          disabled={isRunning}
                         />
                         <span className="settings-audio-system" title={d.name}>{d.name}</span>
                       </label>
@@ -923,7 +957,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
                             placeholder={inputTrackNames.defaults[d.id] || "Track name"}
                             value={inputNames[d.id] ?? ""}
                             onChange={(e) => setInputName(d.id, e.target.value)}
-                            disabled={isRunning}
                             aria-label={`Track name for ${d.name}`}
                           />
                         </span>
@@ -938,7 +971,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
         <MissingDevices
           ids={missingInput}
           label={missingLabel(inputNames)}
-          isRunning={isRunning}
           onToggle={toggleInputDevice}
         />
       </div>
@@ -973,7 +1005,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
                 step={16}
                 value={customW}
                 onChange={(e) => setCustomW(parseInt(e.target.value, 10) || 0)}
-                disabled={isRunning}
               />
               <span className="s-row-stat">×</span>
               <input
@@ -984,7 +1015,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
                 step={16}
                 value={customH}
                 onChange={(e) => setCustomH(parseInt(e.target.value, 10) || 0)}
-                disabled={isRunning}
               />
             </SettingsRow>
           )}
@@ -1015,7 +1045,6 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
                 step={1000}
                 value={bitrateKbps}
                 onChange={(e) => setBitrateKbps(parseInt(e.target.value, 10) || 0)}
-                disabled={isRunning}
               />
               <span className="s-row-stat">kbps</span>
             </SettingsRow>
