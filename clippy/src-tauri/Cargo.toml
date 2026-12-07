@@ -50,7 +50,9 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 # No "zip" feature: updates ship as a signed NSIS .exe, never an archive,
 # so the zip/tar extraction code (and its advisories) needn't be built.
-tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
+# Held at 2.10 to match @tauri-apps/plugin-updater in package.json — `tauri
+# build` refuses a Rust/npm major.minor mismatch. Bump both together.
+tauri-plugin-updater = { version = "~2.10", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-process = "2"
 # Single-instance guard. A second launch routes its argv to the running
 # instance (which surfaces the file via clippy://open-saved) and then
