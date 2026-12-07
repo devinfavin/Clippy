@@ -435,6 +435,11 @@ kbd {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.timeline-row {
+  padding: var(--s-3) var(--s-4) 0;
 }
 
 /* ---------------------------------------------------------- *
@@ -445,12 +450,10 @@ kbd {
  *  optional inline actions.                                    *
  * ---------------------------------------------------------- */
 .status-strip {
-  /* Pass-2: always reserves its row of height so the timeline never shifts
-     when a status appears. The inner card fades in/out instead of the
-     surrounding height animating. */
-  height: 56px;
-  margin: var(--s-2) var(--s-4) 0;
-  flex-shrink: 0;
+  /* Fills the free middle of the transport row; always rendered so the row
+     never reflows. The inner card fades in/out. */
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   overflow: hidden;
@@ -687,7 +690,11 @@ kbd {
 .filemeta-line {
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
+  /* One line, clipped in narrow windows — wrapping stacked the specs
+     word by word and made the topbar ~160px tall. */
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
   gap: 6px;
   font-size: var(--fs-small);
   color: var(--text-tertiary);
@@ -983,8 +990,6 @@ kbd {
   align-items: center;
   gap: var(--s-3);
   padding: var(--s-3) var(--s-4);
-  background: var(--panel);
-  border-top: 1px solid var(--border);
 }
 /* Current position is the loudest text in the transport — answers
    "where am I in the file". Total time recedes to one tier dimmer. */
@@ -1084,47 +1089,6 @@ kbd {
   border-color: var(--border-2);
 }
 
-/* Slot reserves space for the draft chip even when it's not visible — chip
-   toggles via `visibility: hidden`, never via display/conditional render.
-   Without the reserved slot, adding/clearing a draft endpoint shifts the
-   transport row laterally on every click. Width fits "draft 0:00.00 →
-   0:00.00" with tabular-nums so digit changes don't shift either. */
-.draft-chip-slot {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  min-width: 180px;
-}
-/* Draft readout — chip-shaped so it reads as state, not action. Goes accent
-   the moment the user has either an in or out marked, neutral otherwise. */
-.draft-chip {
-  display: inline-flex;
-  align-items: baseline;
-  gap: var(--s-1);
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  font-size: var(--fs-small);
-  color: var(--dim);
-  font-variant-numeric: tabular-nums;
-  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
-}
-.draft-chip.is-active {
-  background: var(--accent-tint);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  color: var(--text);
-}
-.draft-chip-label {
-  text-transform: uppercase;
-  font-size: 10px;
-  letter-spacing: 0.6px;
-  color: var(--dim);
-  font-weight: var(--w-medium);
-}
-.draft-chip.is-active .draft-chip-label { color: var(--accent); }
-.draft-chip-value { font-size: var(--fs-small); }
-
 /* ---------------------------------------------------------- *
  *  Timeline + waveform                                         *
  *  Sits inside .transport-row as the flex-1 middle column;    *
@@ -1133,9 +1097,7 @@ kbd {
  * ---------------------------------------------------------- */
 .timeline {
   position: relative;
-  flex: 1;
-  min-width: 0;
-  height: 56px;
+  height: 64px;
   cursor: pointer;
   /* overflow visible so the hover tooltip can float above this box. The
      inner container handles clipping for the canvases / region bands. */
@@ -1555,7 +1517,20 @@ button.btn-armed {
   letter-spacing: 0.2px;
   margin-right: 4px;
 }
+.hints-items {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  overflow: hidden;
+  /* Fades whatever overflows; when everything fits, the faded strip is
+     empty space. */
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
+}
 .hint-item {
+  flex-shrink: 0;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: var(--s-1);
@@ -1573,7 +1548,6 @@ button.btn-armed {
   background: var(--panel-3);
   border-color: color-mix(in srgb, var(--accent) 35%, var(--border-2));
 }
-.hints-spacer { flex: 1; }
 
 /* Replay buffer status pill — sits in the footer hints row, only visible
    when the buffer is running. Color-coded so it's glanceable. */
@@ -2149,6 +2123,8 @@ button.btn-armed {
   vertical-align: middle;
 }
 .hints-edit {
+  flex-shrink: 0;
+  white-space: nowrap;
   background: transparent;
   border: 1px solid transparent;
   padding: 4px 10px;

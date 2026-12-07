@@ -1495,8 +1495,9 @@ function Editor() {
       : 0;
 
   // Compute the single status to surface in the strip. Highest-priority
-  // state wins. Order, top to bottom: error > work-in-flight > export-done
-  // confirmation > frame-copied confirmation > scrubbing > looping > nothing.
+  // state wins. Order, top to bottom: load error > replay error > notice >
+  // work-in-flight > region being marked > export-done > replay-saved >
+  // frame-copied > scrubbing > looping > nothing.
   // Single status surface for the app.
   //
   // Memoized so the StatusStrip's prop reference is stable across renders
@@ -1549,6 +1550,9 @@ function Editor() {
           : `Exporting`;
       return { kind: "phase", label, progress: phase.progress };
     }
+    if (draftIn != null || draftOut != null) {
+      return { kind: "draft", inSecs: draftIn, outSecs: draftOut };
+    }
     if (lastExport) {
       return {
         kind: "export-done",
@@ -1591,6 +1595,8 @@ function Editor() {
     replayError,
     notice,
     proxySrc,
+    draftIn,
+    draftOut,
     loadFile,
     frameToast,
     isScrubbing,
@@ -1883,40 +1889,94 @@ function Editor() {
       />
       </div>
 
-      {/* Bottom zone — status strip (consolidated) + transport (always) +
-          tool slots (conditional, in fixed-height containers so adding the
-          first region or loading a multi-track source doesn't shift earlier
-          layout). */}
+      {/* Bottom zone — full-width timeline, then the transport row (time,
+          playback, status, marks), then the shortcut hints. */}
       <section className="shell-bottom">
-      <StatusStrip content={statusContent} />
+      {/* Full-width timeline: the main surface for trimming, so it no longer
+          competes with the transport controls for width. */}
+      <section className="timeline-row">
+        <section
+          className="timeline"
+          ref={timelineRef}
+          onPointerDown={onTimelinePointerDown}
+          onPointerMove={onTimelinePointerMove}
+          onPointerUp={onTimelinePointerUp}
+          onPointerCancel={onTimelinePointerUp}
+          onPointerLeave={onTimelinePointerLeave}
+        >
+          <div className="timeline-inner">
+          <canvas ref={keyframeCanvasRef} className="keyframes" />
+          <canvas ref={waveCanvasRef} className="waveform" />
+          {/* committed regions (one band per region; edges are draggable) */}
+          {regions.map((r, i) => {
+            if (duration <= 0) return null;
+            const left = (r.inSecs / duration) * 100;
+            const width = Math.max(0, ((r.outSecs - r.inSecs) / duration) * 100);
+            const isResizingThis = resizingEdge?.regionId === r.id;
+            const color = resolveRegionColor(r, i);
+            return (
+              <div
+                key={r.id}
+                className="region-band"
+                style={{ left: `${left}%`, width: `${width}%`, ["--region-color" as never]: color }}
+                title={`${regionDisplayName(r, i)}: ${fmtTime(r.inSecs)} → ${fmtTime(r.outSecs)} — drag edges to adjust`}
+              >
+                <div
+                  className={`region-edge-handle left${isResizingThis && resizingEdge?.edge === "in" ? " active" : ""}`}
+                  onPointerDown={(e) => startEdgeResize(e, r.id, "in")}
+                  onPointerMove={onEdgeResizeMove}
+                  onPointerUp={onEdgeResizeUp}
+                  onPointerCancel={onEdgeResizeUp}
+                />
+                <span className="region-band-num">{i + 1}</span>
+                <span className="region-band-dur mono" aria-hidden>
+                  {fmtTime(r.outSecs - r.inSecs)}
+                </span>
+                <div
+                  className={`region-edge-handle right${isResizingThis && resizingEdge?.edge === "out" ? " active" : ""}`}
+                  onPointerDown={(e) => startEdgeResize(e, r.id, "out")}
+                  onPointerMove={onEdgeResizeMove}
+                  onPointerUp={onEdgeResizeUp}
+                  onPointerCancel={onEdgeResizeUp}
+                />
+              </div>
+            );
+          })}
+          {/* draft band (only when both endpoints set) */}
+          {draftInPct != null && draftOutPct != null && draftOutPct > draftInPct && (
+            <div
+              className="region-band draft"
+              style={{ left: `${draftInPct}%`, width: `${draftOutPct - draftInPct}%` }}
+              title="Draft (will commit when in < out)"
+            />
+          )}
+          {/* draft markers */}
+          {draftInPct != null && <div className="marker mark-in" style={{ left: `${draftInPct}%` }} />}
+          {draftOutPct != null && <div className="marker mark-out" style={{ left: `${draftOutPct}%` }} />}
+          <div ref={playheadElRef} className="playhead" style={{ left: `${playheadPct}%` }} />
+          </div>
+          {/* Hover tooltip — frame thumbnail + timecode at the cursor position.
+              Lives OUTSIDE the .timeline-inner clip box so it can escape the
+              rounded-corner mask and float above the row. */}
+          {hoverTime != null && hoverPct != null && !isScrubbing && phase.kind === "ready" && (
+            <div
+              className="timeline-hover-frame"
+              style={{ left: `${hoverPct}%` }}
+              aria-hidden
+            >
+              <div className="timeline-hover-frame-thumb">
+                <canvas ref={previewCanvasRef} width={160} height={90} />
+              </div>
+              <div className="timeline-hover-frame-time">{fmtTime(hoverTime)}</div>
+            </div>
+          )}
+        </section>
+      </section>
       <section className="transport-row">
         <div className="time-readout">
           <span ref={timeTextRef} className="mono">{fmtTime(currentTime)}</span>
           <span className="dim mono"> / {fmtTime(duration)}</span>
         </div>
-        {/* Draft chip — always in the DOM with a reserved slot; toggled via
-            visibility so adding/clearing a draft endpoint doesn't shift the
-            transport row. Sits next to the time-readout because both belong
-            to the "where am I" axis. Active = filled chip; otherwise the
-            slot is invisible but holds its space. */}
-        <div
-          className="draft-chip-slot"
-          aria-hidden={!(draftIn != null || draftOut != null)}
-        >
-          <span
-            className={`draft-chip${(draftIn != null || draftOut != null) ? " is-active" : ""}`}
-            title="In-progress region; commits when in < out"
-            style={{
-              visibility: (draftIn != null || draftOut != null) ? "visible" : "hidden",
-            }}
-          >
-            <span className="draft-chip-label">draft</span>
-            <span className="draft-chip-value mono">
-              {draftIn != null ? fmtTime(draftIn) : "--"} → {draftOut != null ? fmtTime(draftOut) : "--"}
-            </span>
-          </span>
-        </div>
-
         <div className="transport-buttons">
           <button
             onClick={() => seek(0)}
@@ -1979,82 +2039,9 @@ function Editor() {
           </button>
         </div>
 
-      <section
-        className="timeline"
-        ref={timelineRef}
-        onPointerDown={onTimelinePointerDown}
-        onPointerMove={onTimelinePointerMove}
-        onPointerUp={onTimelinePointerUp}
-        onPointerCancel={onTimelinePointerUp}
-        onPointerLeave={onTimelinePointerLeave}
-      >
-        <div className="timeline-inner">
-        <canvas ref={keyframeCanvasRef} className="keyframes" />
-        <canvas ref={waveCanvasRef} className="waveform" />
-        {/* committed regions (one band per region; edges are draggable) */}
-        {regions.map((r, i) => {
-          if (duration <= 0) return null;
-          const left = (r.inSecs / duration) * 100;
-          const width = Math.max(0, ((r.outSecs - r.inSecs) / duration) * 100);
-          const isResizingThis = resizingEdge?.regionId === r.id;
-          const color = resolveRegionColor(r, i);
-          return (
-            <div
-              key={r.id}
-              className="region-band"
-              style={{ left: `${left}%`, width: `${width}%`, ["--region-color" as never]: color }}
-              title={`${regionDisplayName(r, i)}: ${fmtTime(r.inSecs)} → ${fmtTime(r.outSecs)} — drag edges to adjust`}
-            >
-              <div
-                className={`region-edge-handle left${isResizingThis && resizingEdge?.edge === "in" ? " active" : ""}`}
-                onPointerDown={(e) => startEdgeResize(e, r.id, "in")}
-                onPointerMove={onEdgeResizeMove}
-                onPointerUp={onEdgeResizeUp}
-                onPointerCancel={onEdgeResizeUp}
-              />
-              <span className="region-band-num">{i + 1}</span>
-              <span className="region-band-dur mono" aria-hidden>
-                {fmtTime(r.outSecs - r.inSecs)}
-              </span>
-              <div
-                className={`region-edge-handle right${isResizingThis && resizingEdge?.edge === "out" ? " active" : ""}`}
-                onPointerDown={(e) => startEdgeResize(e, r.id, "out")}
-                onPointerMove={onEdgeResizeMove}
-                onPointerUp={onEdgeResizeUp}
-                onPointerCancel={onEdgeResizeUp}
-              />
-            </div>
-          );
-        })}
-        {/* draft band (only when both endpoints set) */}
-        {draftInPct != null && draftOutPct != null && draftOutPct > draftInPct && (
-          <div
-            className="region-band draft"
-            style={{ left: `${draftInPct}%`, width: `${draftOutPct - draftInPct}%` }}
-            title="Draft (will commit when in < out)"
-          />
-        )}
-        {/* draft markers */}
-        {draftInPct != null && <div className="marker mark-in" style={{ left: `${draftInPct}%` }} />}
-        {draftOutPct != null && <div className="marker mark-out" style={{ left: `${draftOutPct}%` }} />}
-        <div ref={playheadElRef} className="playhead" style={{ left: `${playheadPct}%` }} />
-        </div>
-        {/* Hover tooltip — frame thumbnail + timecode at the cursor position.
-            Lives OUTSIDE the .timeline-inner clip box so it can escape the
-            rounded-corner mask and float above the row. */}
-        {hoverTime != null && hoverPct != null && !isScrubbing && phase.kind === "ready" && (
-          <div
-            className="timeline-hover-frame"
-            style={{ left: `${hoverPct}%` }}
-            aria-hidden
-          >
-            <div className="timeline-hover-frame-thumb">
-              <canvas ref={previewCanvasRef} width={160} height={90} />
-            </div>
-            <div className="timeline-hover-frame-time">{fmtTime(hoverTime)}</div>
-          </div>
-        )}
-      </section>
+        {/* Status sits in the free middle of the transport row, so it takes
+            no height of its own and nothing shifts when it appears. */}
+        <StatusStrip content={statusContent} />
 
         <div className="mark-buttons">
           {/* Primary marks — subtly accented so the eye lands here first.
@@ -2124,6 +2111,9 @@ function Editor() {
           };
           return (
             <>
+              {/* Hints that don't fit a narrow window fade out at the edge;
+                  "edit shortcuts…" always stays visible. */}
+              <span className="hints-items">
               <HintKbd onClick={openKeyboardSettings} bind={keybinds.playPause} label="play/pause" />
               <HintKbd onClick={openKeyboardSettings} bind={keybinds.frameBack} secondaryBind={keybinds.frameForward} label="frame" />
               <HintKbd onClick={openKeyboardSettings} bind={keybinds.jumpStart} secondaryBind={keybinds.jumpEnd} label="jump" />
@@ -2141,7 +2131,7 @@ function Editor() {
                   label="jump to region"
                 />
               )}
-              <span className="hints-spacer" />
+              </span>
               <button className="hints-edit" onClick={openKeyboardSettings} title="Edit shortcuts">
                 edit shortcuts…
               </button>

@@ -14,7 +14,9 @@ export type StatusContent =
   | { kind: "replay-saved"; path: string; onOpen: () => void; onDismiss: () => void }
   | { kind: "frame-copied"; onDismiss: () => void }
   | { kind: "looping"; regionIndex: number; regionColor: string; onStop: () => void }
-  | { kind: "scrubbing"; time: number };
+  | { kind: "scrubbing"; time: number }
+  /** A region being marked with Set In / Set Out; commits once in < out. */
+  | { kind: "draft"; inSecs: number | null; outSecs: number | null };
 
 type Tone = "info" | "accent" | "muted" | "success" | "error";
 
@@ -65,6 +67,13 @@ const SVG = {
       <line x1="12" y1="16" x2="12.01" y2="16" />
     </svg>
   ),
+  marks: (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M7 4H4v16h3" />
+      <path d="M17 4h3v16h-3" />
+    </svg>
+  ),
   close: (
     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
          strokeWidth="2" strokeLinecap="round">
@@ -79,8 +88,8 @@ const SVG = {
 export const StatusStrip = memo(StatusStripImpl);
 
 function StatusStripImpl(props: { content: StatusContent | null }) {
-  // Render an empty strip (collapsed) when there's no content. The CSS
-  // animates max-height + opacity so showing/hiding feels intentional.
+  // Always rendered, so the transport row it sits in never reflows; the
+  // inner card fades in and out.
   const visible = props.content != null;
   return (
     <div className={`status-strip${visible ? " visible" : ""}`} aria-live="polite">
@@ -120,6 +129,19 @@ function StatusContentView({ content }: { content: StatusContent }) {
       );
     case "scrubbing":
       return <Row tone="muted" icon={SVG.scrub} text={`Scrubbing · ${fmtTime(content.time)}`} />;
+    case "draft":
+      return (
+        <Row tone="accent" icon={SVG.marks}
+             text={
+               <span title="New region — it's added once the in point is before the out point">
+                 New region{" "}
+                 <span className="mono">
+                   {content.inSecs != null ? fmtTime(content.inSecs) : "--"} →{" "}
+                   {content.outSecs != null ? fmtTime(content.outSecs) : "--"}
+                 </span>
+               </span>
+             } />
+      );
     case "frame-copied":
       return (
         <Row tone="success" icon={SVG.check}
