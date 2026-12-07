@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   appLabel,
+  withAppNames,
   channelSpecs,
   exeName,
   listedApps,
@@ -96,5 +97,22 @@ describe("appLabel", () => {
   it("uses a known name or tidies the exe name", () => {
     expect(appLabel("msedge.exe")).toBe("Microsoft Edge");
     expect(appLabel("obs64.exe")).toBe("Obs64");
+  });
+
+  it("prefers the name the executable reports", () => {
+    expect(appLabel("Wow.exe", { "wow.exe": "World of Warcraft" })).toBe("World of Warcraft");
+  });
+});
+
+describe("withAppNames", () => {
+  it("adds reported names and keeps identity when nothing is new", () => {
+    const names = { "wow.exe": "World of Warcraft" };
+    expect(withAppNames(names, [{ exe: "wow.exe", active: true, name: "World of Warcraft" }])).toBe(names);
+    expect(
+      withAppNames(names, [
+        { exe: "Discord.exe", active: true, name: "Discord" },
+        { exe: "x.exe", active: false, name: null },
+      ])
+    ).toEqual({ "wow.exe": "World of Warcraft", "discord.exe": "Discord" });
   });
 });

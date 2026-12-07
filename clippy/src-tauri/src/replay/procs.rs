@@ -108,6 +108,9 @@ pub struct AudioApp {
     pub exe: String,
     /// Playing right now, rather than just holding a session open.
     pub active: bool,
+    /// The executable's own display name ("World of Warcraft" for wow.exe),
+    /// when its version resource has one.
+    pub name: Option<String>,
 }
 
 /// Apps with an audio session on any active output device, sorted by exe —
@@ -129,6 +132,7 @@ pub fn audio_apps() -> Vec<AudioApp> {
     let exe_of: HashMap<u32, String> = procs.into_iter().map(|p| (p.pid, p.exe)).collect();
     let own = std::process::id();
     let mut apps: HashMap<String, bool> = HashMap::new();
+    let mut pid_of: HashMap<String, u32> = HashMap::new();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(enumerator) =
@@ -159,21 +163,27 @@ pub fn audio_apps() -> Vec<AudioApp> {
                 else {
                     continue;
                 };
-                // pid 0 is the system-sounds session.
+                // pid 0 is the system-sounds session; audiodg.exe is Windows'
+                // audio engine, not an app anyone would route.
                 let Some(exe) = exe_of
                     .get(&pid)
-                    .filter(|_| pid != 0 && !descends_from(pid, own, &parent_of))
+                    .filter(|e| pid != 0 && e.as_str() != "audiodg.exe")
+                    .filter(|_| !descends_from(pid, own, &parent_of))
                 else {
                     continue;
                 };
                 let active = ctl.GetState().is_ok_and(|s| s == AudioSessionStateActive);
                 *apps.entry(exe.clone()).or_default() |= active;
+                pid_of.entry(exe.clone()).or_insert(pid);
             }
         }
     }
     let mut out: Vec<AudioApp> = apps
         .into_iter()
-        .map(|(exe, active)| AudioApp { exe, active })
+        .map(|(exe, active)| {
+            let name = pid_of.get(&exe).and_then(|&pid| display_name(pid));
+            AudioApp { exe, active, name }
+        })
         .collect();
     out.sort_by(|a, b| a.exe.cmp(&b.exe));
     out
@@ -182,6 +192,100 @@ pub fn audio_apps() -> Vec<AudioApp> {
 #[cfg(not(windows))]
 pub fn audio_apps() -> Vec<AudioApp> {
     Vec::new()
+}
+
+/// A process's display name from its executable's version resource:
+/// FileDescription, else ProductName. Cached per executable path — the
+/// Settings list asks every few seconds.
+#[cfg(windows)]
+fn display_name(pid: u32) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u16>, Option<String>>>> = OnceLock::new();
+    let path = image_path(pid)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok()?.get(&path) {
+        return hit.clone();
+    }
+    let name = version_string(&path);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(path, name.clone());
+    }
+    name
+}
+
+/// Full path of a process's executable, NUL-terminated UTF-16.
+#[cfg(windows)]
+fn image_path(pid: u32) -> Option<Vec<u16>> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        buf.truncate(len as usize);
+        buf.push(0);
+        Some(buf)
+    }
+}
+
+#[cfg(windows)]
+fn version_string(path: &[u16]) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    unsafe {
+        let file = PCWSTR(path.as_ptr());
+        let size = GetFileVersionInfoSizeW(file, None);
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        GetFileVersionInfoW(file, 0, size, block.as_mut_ptr().cast()).ok()?;
+        let query = |sub: &str| -> Option<&[u16]> {
+            let sub: Vec<u16> = sub.encode_utf16().chain([0]).collect();
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            VerQueryValueW(
+                block.as_ptr().cast(),
+                PCWSTR(sub.as_ptr()),
+                &mut ptr,
+                &mut len,
+            )
+            .as_bool()
+            .then(|| std::slice::from_raw_parts(ptr as *const u16, len as usize))
+        };
+        // Language/code-page pairs the resource carries, then US English.
+        let mut langs: Vec<[u16; 2]> = Vec::new();
+        if let Some(raw) = query("\\VarFileInfo\\Translation") {
+            // `len` here counts bytes, so the u16 view is twice too long.
+            let pairs = &raw[..raw.len() / 2];
+            langs.extend_from_slice(pairs.as_chunks::<2>().0);
+        }
+        langs.push([0x0409, 0x04B0]);
+        for key in ["FileDescription", "ProductName"] {
+            for [lang, cp] in &langs {
+                let Some(raw) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}"))
+                else {
+                    continue;
+                };
+                let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                let s = String::from_utf16_lossy(&raw[..end]).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +346,25 @@ mod tests {
             outside_tree_of(roots, 50, &parent_of),
             vec![(60, "discord.exe".to_string())]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_a_display_name_from_the_version_resource() {
+        // Localised on non-English Windows, so only check one is found.
+        let path: Vec<u16> = r"C:\Windows\explorer.exe"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let name = version_string(&path);
+        assert!(name.as_deref().is_some_and(|n| !n.is_empty()), "{name:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_this_process_or_says_it_cant() {
+        // The test binary has no version resource: None, not a panic.
+        let _ = display_name(std::process::id());
     }
 
     #[test]

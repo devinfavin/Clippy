@@ -14,6 +14,7 @@ import {
   channelSpecs,
   exeName,
   setRoute,
+  withAppNames,
   withoutTracked,
   type AudioApp,
   type Route,
@@ -138,6 +139,15 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
   );
   const [appRoutes, setAppRoutes] = useState<Routes>(readRoutes);
   const [audioApps, setAudioApps] = useState<AudioApp[]>([]);
+  // Display names apps have reported, kept so a closed app still shows
+  // "World of Warcraft" rather than "Wow".
+  const [appNames, setAppNames] = useState<Record<string, string>>(() => lsMap(LS.appNames));
+  useEffect(() => {
+    setAppNames((prev) => withAppNames(prev, audioApps));
+  }, [audioApps]);
+  useEffect(() => {
+    localStorage.setItem(LS.appNames, JSON.stringify(appNames));
+  }, [appNames]);
 
   // ----- games allowlist -----
   const [games, setGames] = useState<string[]>([]);
@@ -577,13 +587,13 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
         channels: appChannelsOn ? channelSpecs(appRoutes, trackedExes) : [],
         outputs: outputNames.names,
         inputs: inputTrackNames.names,
-        appLabel,
+        appLabel: (exe) => appLabel(exe, appNames),
         // Name what's running first, then the user's own routes, then
         // defaults for apps that may not even be installed.
         rank: (exe) =>
           audioApps.some((a) => a.exe.toLowerCase() === exe) ? 0 : exe in appRoutes ? 1 : 2,
       }),
-    [captureMode, useProcessLoopback, appChannelsOn, appRoutes, trackedExes, outputNames, inputTrackNames, audioApps]
+    [captureMode, useProcessLoopback, appChannelsOn, appRoutes, trackedExes, outputNames, inputTrackNames, audioApps, appNames]
   );
   useEffect(() => {
     setAppRoutes((prev) => withoutTracked(prev, trackedExes));
@@ -897,6 +907,7 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
             apps={audioApps}
             routes={appRoutes}
             tracked={trackedExes}
+            names={appNames}
             onRoute={routeApp}
           />
         )}

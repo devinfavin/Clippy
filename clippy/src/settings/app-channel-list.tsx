@@ -27,9 +27,11 @@ export function AppChannelList(props: {
   apps: AudioApp[];
   routes: Routes;
   tracked: ReadonlySet<string>;
+  /** Display names seen so far (exe → name). */
+  names: Readonly<Record<string, string>>;
   onRoute: (exe: string, route: Route) => void;
 }) {
-  const rows = listedApps(props.apps, props.routes, props.tracked);
+  const rows = listedApps(props.apps, props.routes, props.tracked, props.names);
   if (rows.length === 0) {
     return (
       <p className="settings-section-blurb">
@@ -42,7 +44,7 @@ export function AppChannelList(props: {
       {rows.map((a) => (
         <SettingsRow
           key={a.exe}
-          title={appLabel(a.exe)}
+          title={appLabel(a.exe, props.names)}
           subtitle={
             `${a.exe} · ${STATE_TEXT[a.state]}` +
             (a.tracked ? " · tracked game, recorded as the game track" : "")
@@ -53,7 +55,7 @@ export function AppChannelList(props: {
             onChange={(r) => props.onRoute(a.exe, r)}
             options={OPTIONS}
             width={130}
-            ariaLabel={`Channel for ${appLabel(a.exe)}`}
+            ariaLabel={`Channel for ${appLabel(a.exe, props.names)}`}
             disabled={a.tracked}
           />
         </SettingsRow>

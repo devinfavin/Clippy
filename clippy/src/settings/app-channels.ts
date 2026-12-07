@@ -25,6 +25,8 @@ export interface AudioApp {
   exe: string;
   /** Playing right now rather than just holding a session open. */
   active: boolean;
+  /** The executable's own display name ("World of Warcraft"), if it has one. */
+  name?: string | null;
 }
 
 /** One entry of `replay_start`'s / `replay_set_app_channels`' channel list. */
@@ -147,9 +149,11 @@ export function setRoute(routes: Routes, exe: string, route: Route): Routes {
   return next;
 }
 
-export function appLabel(exe: string): string {
+/** An app's display name: the name its executable reports (remembered in
+ *  `names` once seen), else a known label, else the tidied exe name. */
+export function appLabel(exe: string, names?: Readonly<Record<string, string>>): string {
   const key = exe.toLowerCase();
-  const known = LABELS[key];
+  const known = names?.[key] ?? LABELS[key];
   if (known) return known;
   const base = exe.replace(/\.exe$/i, "");
   return base.charAt(0).toUpperCase() + base.slice(1);
@@ -168,7 +172,8 @@ export interface ListedApp {
 export function listedApps(
   running: AudioApp[],
   routes: Routes,
-  tracked: ReadonlySet<string> = NO_GAMES
+  tracked: ReadonlySet<string> = NO_GAMES,
+  names?: Readonly<Record<string, string>>
 ): ListedApp[] {
   const rows = new Map<string, ListedApp>();
   for (const a of running) {
@@ -178,5 +183,20 @@ export function listedApps(
   for (const exe of Object.keys(routes)) {
     if (!rows.has(exe)) rows.set(exe, { exe, state: "closed", tracked: tracked.has(exe) });
   }
-  return [...rows.values()].sort((a, b) => appLabel(a.exe).localeCompare(appLabel(b.exe)));
+  return [...rows.values()].sort((a, b) =>
+    appLabel(a.exe, names).localeCompare(appLabel(b.exe, names))
+  );
+}
+
+/** `names` plus any display names `apps` report; the same object when
+ *  nothing is new. */
+export function withAppNames(
+  names: Record<string, string>,
+  apps: AudioApp[]
+): Record<string, string> {
+  const fresh = apps.filter((a) => a.name && names[a.exe.toLowerCase()] !== a.name);
+  if (fresh.length === 0) return names;
+  const next = { ...names };
+  for (const a of fresh) next[a.exe.toLowerCase()] = a.name as string;
+  return next;
 }

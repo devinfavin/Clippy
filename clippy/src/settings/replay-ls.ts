@@ -15,7 +15,8 @@ export const LS = {
   deviceOsNames: "clippy-replay-device-os-names", // map: deviceId → Windows device name
   processLoopback: "clippy-replay-process-loopback",
   appChannelsOn: "clippy-replay-app-channels-on",
-  appRoutes: "clippy-replay-app-routes", // map: exe → "Chat" | "Media" | "Aux" | "none"
+  appRoutes: "clippy-replay-app-routes", // map: exe → "Game" | "Chat" | "Media" | "Aux" | "none"
+  appNames: "clippy-replay-app-names", // map: exe → display name its executable reports
   autoStart: "clippy-replay-auto-start",
   hideOnClose: "clippy-hide-on-close",
   diagVerbose: "clippy-diag-verbose",
