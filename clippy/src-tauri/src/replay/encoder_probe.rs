@@ -222,7 +222,7 @@ fn noise_frames(n: usize) -> Vec<Vec<u8>> {
     (0..n)
         .map(|_| {
             let mut f = vec![0u8; (PROBE_W * PROBE_H * 4) as usize];
-            for chunk in f.chunks_exact_mut(8) {
+            for chunk in f.as_chunks_mut::<8>().0 {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;

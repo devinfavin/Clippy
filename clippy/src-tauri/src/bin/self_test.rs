@@ -865,7 +865,7 @@ fn check_rate_control() -> Result<String, String> {
     let frames: Vec<Vec<u8>> = (0..8)
         .map(|_| {
             let mut f = vec![0u8; (W * H * 4) as usize];
-            for chunk in f.chunks_exact_mut(8) {
+            for chunk in f.as_chunks_mut::<8>().0 {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
@@ -1092,8 +1092,10 @@ fn check_aac_encode() -> Result<String, String> {
             .map_err(|e| format!("ffmpeg decode spawn: {e}"))?;
         let onset = decoded
             .stdout
-            .chunks_exact(2)
-            .position(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > 1000);
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|&c| i16::from_le_bytes(c).unsigned_abs() > 1000);
         let _ = std::fs::remove_file(&path);
         let listing = String::from_utf8_lossy(&out.stdout).replace(['\r', '\n'], " ");
         if !out.status.success() || !listing.contains("aac,48000,2") {
@@ -1372,10 +1374,9 @@ fn render_tone(
                         let out = unsafe {
                             std::slice::from_raw_parts_mut(buf as *mut i16, n as usize * 2)
                         };
-                        for frame in out.chunks_exact_mut(2) {
+                        for frame in out.as_chunks_mut::<2>().0 {
                             let v = (phase.sin() * amplitude * i16::MAX as f64) as i16;
-                            frame[0] = v;
-                            frame[1] = v;
+                            *frame = [v, v];
                             phase += step;
                         }
                         let _ = unsafe { render.ReleaseBuffer(n, 0) };
