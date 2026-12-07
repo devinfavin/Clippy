@@ -1747,17 +1747,24 @@ function Editor() {
                   </span>
                   <span className="filemeta-sep">·</span>
                   <span>{fmtTime(info.duration_secs)}</span>
-                  {proxyEncoder && (
-                    <span
-                      className={`strategy-pill ${
-                        proxyEncoder === "direct" || proxyEncoder === "remux"
-                          ? "is-good"
-                          : "is-warn"
-                      }`}
-                      title="Source preparation strategy"
-                    >
-                      {proxyEncoder}
-                    </span>
+                  {/* Only worth a chip when playback isn't the file itself:
+                      "direct" (the usual case) says nothing to the user. */}
+                  {proxyEncoder && proxyEncoder !== "direct" && (
+                    proxyEncoder === "remux" ? (
+                      <span
+                        className="strategy-pill is-good"
+                        title="Rewrapped into a playable container for preview — no re-encode. Exports use the original file."
+                      >
+                        rewrapped
+                      </span>
+                    ) : (
+                      <span
+                        className="strategy-pill is-warn"
+                        title={`Previewing a re-encoded copy (${proxyEncoder}) because the original can't play directly. Exports use the original file.`}
+                      >
+                        preview copy
+                      </span>
+                    )
                   )}
                 </span>
               )}
