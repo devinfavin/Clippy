@@ -3,12 +3,19 @@ import { captureKeybind, type ActionId, type Keybinds } from "../keybinds";
 
 /// Capture next keypress when listening to bind a new shortcut. Esc cancels
 /// without writing; any other capturable keystroke updates the bound action.
+/// Recording only lasts while `active` (Settings open on its Keyboard tab):
+/// closing Settings or switching tabs cancels it, so a later keypress
+/// elsewhere can't silently rebind the action.
 export function useKeybindCapture(args: {
+  active: boolean;
   listeningAction: ActionId | null;
   setListeningAction: React.Dispatch<React.SetStateAction<ActionId | null>>;
   setKeybinds: React.Dispatch<React.SetStateAction<Keybinds>>;
 }): void {
-  const { listeningAction, setListeningAction, setKeybinds } = args;
+  const { active, listeningAction, setListeningAction, setKeybinds } = args;
+  useEffect(() => {
+    if (!active && listeningAction) setListeningAction(null);
+  }, [active, listeningAction, setListeningAction]);
   useEffect(() => {
     if (!listeningAction) return;
     const onKey = (e: KeyboardEvent) => {

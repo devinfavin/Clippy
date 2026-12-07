@@ -1282,7 +1282,12 @@ function Editor() {
     }
   }, [handleOpen, playPause, stepFrames, seek, duration, setIn, setOut, handleExport, toggleLoopRegion, regions, cropCurrentRegion, saveCurrentFrame]);
   useGlobalKeybinds({ keybinds, listeningAction, phase, dispatch: dispatchKeybind });
-  useKeybindCapture({ listeningAction, setListeningAction, setKeybinds });
+  useKeybindCapture({
+    active: keybindsOpen && settingsTab === "keyboard",
+    listeningAction,
+    setListeningAction,
+    setKeybinds,
+  });
   useModalEscClose(keybindsOpen && !listeningAction, () => setKeybindsOpen(false));
 
   // ---- timeline interaction ----
