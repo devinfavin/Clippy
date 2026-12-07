@@ -53,7 +53,6 @@ import { useAudioTracks } from "./useAudioTracks";
 import { StatusStrip, type StatusContent } from "./StatusStrip";
 import { TipsModal } from "./TipsModal";
 import { OnboardingHint } from "./OnboardingHint";
-import { ReplayStatusPill } from "./ReplayStatusPill";
 import { useUpdater } from "./useUpdater";
 import { ReplaySettings } from "./ReplaySettings";
 import { useDragDropFile } from "./hooks/use-drag-drop-file";
@@ -76,6 +75,9 @@ import { EditorRail, type RailTab } from "./components/EditorRail";
 import { RegionsPanel } from "./components/RegionsPanel";
 import { CropPanel } from "./components/CropPanel";
 import { ClipsLibrary } from "./components/ClipsLibrary";
+import { Sidebar } from "./components/Sidebar";
+import { useClips } from "./components/use-clips";
+import type { ClipFilter } from "./components/clips";
 import "./App.css";
 
 import { Showcase } from "./Showcase";
@@ -111,10 +113,12 @@ function Editor() {
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
   const [srcPath, setSrcPath] = useState<string | null>(null);
-  // The clips library over an open clip (the Clippy logo); with no clip open
-  // it's always shown. The editor stays mounted underneath, so going back is
-  // instant.
+  // The clips library over an open clip (the Clippy logo, or the sidebar);
+  // with no clip open it's always shown. The editor stays mounted
+  // underneath, so going back is instant.
   const [libraryOpen, setLibraryOpen] = useState(false);
+  // Which clips the library shows — picked in the sidebar.
+  const [libraryFilter, setLibraryFilter] = useState<ClipFilter>({ kind: "all" });
   // The source whose saved project has been read back; autosave waits for it.
   const [projectLoadedFor, setProjectLoadedFor] = useState<string | null>(null);
   // Bumped per loadFile so a superseded load stops at its next await
@@ -156,6 +160,20 @@ function Editor() {
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("replay");
   const [listeningAction, setListeningAction] = useState<ActionId | null>(null);
   useEffect(() => { saveKeybinds(keybinds); }, [keybinds]);
+
+  const libraryVisible = libraryOpen || (srcPath == null && phase.kind === "idle");
+  const library = useClips(libraryVisible);
+  // Stable so the memoised sidebar skips the editor's per-frame renders.
+  const openSettings = useCallback((tab?: SettingsTabId) => {
+    if (tab) setSettingsTab(tab);
+    setKeybindsOpen(true);
+  }, []);
+  const showLibrary = useCallback((filter: ClipFilter) => {
+    videoRef.current?.pause();
+    setLibraryFilter(filter);
+    setLibraryOpen(true);
+  }, []);
+  const backToEditor = useCallback(() => setLibraryOpen(false), []);
 
   // Auto-updater. Silent check on launch; manual check + install from the
   // About tab. State is passed down so the tab can render the same banner
@@ -1819,10 +1837,6 @@ function Editor() {
             <span className="filemeta-empty">No file loaded</span>
           )}
         </div>
-        {/* Replay buffer status sits in the topbar as the "app state" indicator
-            (analogous to Discord's avatar/status cluster, Steam's online dot).
-            Only renders when the buffer is running — hidden when Idle. */}
-        <ReplayStatusPill onClick={() => { setSettingsTab("replay"); setKeybindsOpen(true); }} />
         {updater.state.kind === "available" && (
           <button
             type="button"
@@ -1842,22 +1856,6 @@ function Editor() {
         >
           ?
         </button>
-        {/* Settings entry point — previously reachable only via the replay
-            pill (hidden when Idle), the bottom hint row, or the rare
-            update-available pill. Gear lives next to the help button so
-            both meta-actions cluster on the right edge before Export. */}
-        <button
-          className="topbar-settings-btn"
-          onClick={() => setKeybindsOpen(true)}
-          title="Settings"
-          aria-label="Settings"
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-          </svg>
-        </button>
         <button
           className="btn primary"
           onClick={openExport}
@@ -1869,16 +1867,32 @@ function Editor() {
         <WindowControls />
       </header>
 
-      {(libraryOpen || (srcPath == null && phase.kind === "idle")) && (
+      <div className="app-body">
+      <Sidebar
+        clips={library.clips}
+        showing={libraryVisible ? "library" : "editor"}
+        filter={libraryFilter}
+        onFilter={showLibrary}
+        openPath={srcPath}
+        onBackToEditor={backToEditor}
+        onOpenSettings={openSettings}
+        settingsOpen={keybindsOpen}
+      />
+      <div className="app-main">
+      {libraryVisible && (
         <ClipsLibrary
+          clips={library.clips}
+          setClips={library.setClips}
+          refresh={library.refresh}
+          filter={libraryFilter}
           onOpenDialog={handleOpen}
           onLoadPath={(p) => {
             setLibraryOpen(false);
             void loadFile(p).catch((e) => logErr("library clip open", e));
           }}
-          onOpenSettings={() => setKeybindsOpen(true)}
+          onOpenSettings={() => openSettings()}
           openPath={srcPath}
-          onBackToEditor={() => setLibraryOpen(false)}
+          onBackToEditor={backToEditor}
           onReleasePath={(p) => {
             if (p === srcPath) closeFile();
           }}
@@ -2301,6 +2315,8 @@ function Editor() {
       </section>{/* /.shell-bottom */}
       </div>
       )}
+      </div>{/* /.app-main */}
+      </div>{/* /.app-body */}
 
       {exportOpen && (
         <ExportModal

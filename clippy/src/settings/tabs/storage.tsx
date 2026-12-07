@@ -26,7 +26,7 @@ type StoragePruneResult = {
 };
 
 // ---- persisted settings ----
-const LS = {
+export const LS = {
   capGb: "clippy.storage.cap_gb",     // 0 = no cap
   unkeptDays: "clippy.storage.unkept_days", // 0 = never
 } as const;
