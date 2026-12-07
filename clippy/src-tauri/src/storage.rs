@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -93,6 +93,8 @@ pub struct SavedReplay {
     pub modified_secs: i64,
     /// Starred in the clips library: never removed by automatic cleanup.
     pub starred: bool,
+    /// The game a renamed replay came from (its name no longer says).
+    pub game: Option<String>,
 }
 
 /// List saved replays in the user's save dir, newest-first. Bounded by
@@ -110,6 +112,7 @@ pub fn storage_list_replays(
         return Ok(Vec::new());
     };
     let starred = read_index(&starred_index_path(&app)?);
+    let games = read_clip_games(&clip_games_path(&app)?);
     let mut out: Vec<SavedReplay> = Vec::new();
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else {
@@ -129,8 +132,10 @@ pub fn storage_list_replays(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let path = entry.path();
+        let key = index_key(&path);
         out.push(SavedReplay {
-            starred: starred.contains(&index_key(&path)),
+            starred: starred.contains(&key),
+            game: games.get(&key).cloned(),
             path: path.to_string_lossy().into_owned(),
             name,
             size_bytes: meta.len(),
@@ -187,6 +192,51 @@ pub(crate) fn opened_index_path(app: &AppHandle) -> Result<PathBuf, String> {
 pub(crate) fn starred_index_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     Ok(dir.join("starred-replays.json"))
+}
+
+/// Games of renamed replays, keyed like the indexes: renaming
+/// `Clippy_Replay_World_of_Warcraft_….mp4` to `Raid kill.mp4` would
+/// otherwise lose which game it belongs to.
+pub(crate) fn clip_games_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("clip-games.json"))
+}
+
+pub(crate) fn read_clip_games(path: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn write_clip_games(path: &Path, games: &HashMap<String, String>) -> Result<(), String> {
+    let json = serde_json::to_string(games).map_err(|e| format!("encode clip games: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("write clip games: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename clip games: {e}"))
+}
+
+/// The game in a Clippy replay file name,
+/// `Clippy_Replay_<Game_Title>_<YYYY-MM-DD_HH-MM-SS>.<ext>` (see
+/// replay::save_active). None for other names, or a replay saved without a
+/// window title.
+pub(crate) fn replay_game(name: &str) -> Option<String> {
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let rest = stem.strip_prefix("Clippy_Replay_")?;
+    const STAMP: usize = "2026-12-07_05-14-08".len();
+    let split = rest.len().checked_sub(STAMP)?;
+    if !rest.is_char_boundary(split) {
+        return None;
+    }
+    let (head, stamp) = rest.split_at(split);
+    let stamp_ok = stamp.chars().enumerate().all(|(i, c)| match i {
+        4 | 7 => c == '-',
+        10 => c == '_',
+        13 | 16 => c == '-',
+        _ => c.is_ascii_digit(),
+    });
+    let title = head.strip_suffix('_')?;
+    (stamp_ok && !title.is_empty()).then(|| title.replace('_', " "))
 }
 
 /// How a clip is keyed in the indexes: canonical path where it resolves
@@ -505,6 +555,20 @@ mod tests {
     const NOW: u64 = 1_000_000_000;
     fn days_ago(d: u64) -> Option<SystemTime> {
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW - d * 86_400))
+    }
+
+    #[test]
+    fn reads_the_game_from_replay_names() {
+        assert_eq!(
+            replay_game("Clippy_Replay_World_of_Warcraft_2026-12-07_05-14-08.mp4").as_deref(),
+            Some("World of Warcraft")
+        );
+        assert_eq!(replay_game("Clippy_Replay_2026-12-07_05-14-08.mp4"), None);
+        assert_eq!(replay_game("Raid kill.mp4"), None);
+        assert_eq!(
+            replay_game("Clippy_Replay_Game_2026-12-07_05-14-0x.mp4"),
+            None
+        );
     }
 
     #[test]

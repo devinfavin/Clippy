@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tokio::sync::Semaphore;
 
-use crate::storage::{index_key, opened_index_path, read_index, starred_index_path, write_index};
+use crate::storage::{
+    clip_games_path, index_key, opened_index_path, read_clip_games, read_index, replay_game,
+    starred_index_path, write_clip_games, write_index,
+};
 
 /// CREATE_NO_WINDOW: ffmpeg/ffprobe are console programs; without this each
 /// run would flash a console window.
@@ -198,6 +201,23 @@ pub fn library_rename(app: AppHandle, path: String, name: String) -> Result<Stri
             let _ = write_index(&idx, &set);
         }
     }
+    // Keep it in its game's group: remember the game its old name carried
+    // (or an earlier rename recorded), unless the new name says it again.
+    if let Ok(games_path) = clip_games_path(&app) {
+        let mut games = read_clip_games(&games_path);
+        let name_of = |p: &Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let game = games
+            .remove(&old_key)
+            .or_else(|| replay_game(&name_of(&src)));
+        if let Some(g) = game.filter(|_| replay_game(&name_of(&dst)).is_none()) {
+            games.insert(new_key, g);
+        }
+        let _ = write_clip_games(&games_path, &games);
+    }
     Ok(dst_str)
 }
 
@@ -215,6 +235,12 @@ pub fn library_trash(app: AppHandle, path: String) -> Result<(), String> {
         let mut set = read_index(&idx);
         if set.remove(&key) {
             let _ = write_index(&idx, &set);
+        }
+    }
+    if let Ok(games_path) = clip_games_path(&app) {
+        let mut games = read_clip_games(&games_path);
+        if games.remove(&key).is_some() {
+            let _ = write_clip_games(&games_path, &games);
         }
     }
     Ok(())
