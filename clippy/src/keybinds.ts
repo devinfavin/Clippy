@@ -20,6 +20,8 @@ export type ActionId =
   | "loopRegion"
   | "cropRegion"
   | "saveFrame"
+  | "undo"
+  | "redo"
   | "saveReplay"
   | "jumpRegion1"
   | "jumpRegion2"
@@ -36,6 +38,10 @@ export const GLOBAL_ACTIONS: ReadonlySet<ActionId> = new Set<ActionId>(["saveRep
 
 export type Keybinds = Record<ActionId, Keybind>;
 
+/** Windows' usual redo key, honoured alongside the redo binding unless the
+ *  user has bound it to another action. */
+export const REDO_ALIAS: Keybind = { key: "y", ctrl: true };
+
 export const ACTION_LABELS: Record<ActionId, string> = {
   openFile: "Open file",
   playPause: "Play / Pause",
@@ -49,6 +55,8 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   loopRegion: "Loop current region",
   cropRegion: "Crop current region",
   saveFrame: "Copy current frame",
+  undo: "Undo",
+  redo: "Redo",
   saveReplay: "Save replay buffer",
   jumpRegion1: "Jump to region 1",
   jumpRegion2: "Jump to region 2",
@@ -61,12 +69,13 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   jumpRegion9: "Jump to region 9",
 };
 
-export type ActionGroup = "playback" | "selection" | "regions" | "capture" | "exports";
+export type ActionGroup = "playback" | "selection" | "regions" | "editing" | "capture" | "exports";
 
 export const ACTION_GROUP_LABELS: Record<ActionGroup, string> = {
   playback:  "Playback",
   selection: "Selection",
   regions:   "Regions",
+  editing:   "Editing",
   capture:   "Capture",
   exports:   "Saves & Exports",
 };
@@ -90,6 +99,8 @@ export const ACTION_GROUPS: Record<ActionId, ActionGroup> = {
   jumpRegion7:  "regions",
   jumpRegion8:  "regions",
   jumpRegion9:  "regions",
+  undo:         "editing",
+  redo:         "editing",
   saveReplay:   "capture",
   openFile:     "exports",
   export:       "exports",
@@ -109,6 +120,8 @@ export const ACTION_DESCRIPTIONS: Record<ActionId, string> = {
   loopRegion:   "Toggle loop playback for the region under the playhead.",
   cropRegion:   "Open the crop overlay for the region under the playhead.",
   saveFrame:    "Copy the current frame to the clipboard; press again within 5 s for a PNG save dialog.",
+  undo:         "Undo the last change to regions, crops, speeds or the audio mix.",
+  redo:         "Redo the last undone change. Ctrl+Y works too unless it's bound to something else.",
   saveReplay:   "Flush the replay buffer to MP4. Fires while Clippy is unfocused.",
   jumpRegion1:  "Jump the playhead to region 1.",
   jumpRegion2:  "Jump the playhead to region 2.",
@@ -134,6 +147,8 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   loopRegion:   { key: "l" },
   cropRegion:   { key: "c", shift: true },
   saveFrame:    { key: "s", shift: true },
+  undo:         { key: "z", ctrl: true },
+  redo:         { key: "z", ctrl: true, shift: true },
   saveReplay:   { key: "F10", alt: true },
   jumpRegion1:  { key: "1" },
   jumpRegion2:  { key: "2" },

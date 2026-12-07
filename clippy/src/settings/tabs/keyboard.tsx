@@ -22,9 +22,9 @@ export function KeyboardSettingsTab(props: {
   const { keybinds, listeningAction, setListeningAction } = props;
   const isJumpRegion = (a: ActionId) => a.startsWith("jumpRegion");
 
-  const groupOrder: ActionGroup[] = ["playback", "selection", "regions", "capture", "exports"];
+  const groupOrder: ActionGroup[] = ["playback", "selection", "regions", "editing", "capture", "exports"];
   const grouped: Record<ActionGroup, ActionId[]> = {
-    playback: [], selection: [], regions: [], capture: [], exports: [],
+    playback: [], selection: [], regions: [], editing: [], capture: [], exports: [],
   };
   for (const action of Object.keys(ACTION_LABELS) as ActionId[]) {
     if (isJumpRegion(action)) continue;

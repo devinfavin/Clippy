@@ -15,6 +15,8 @@ export type StatusContent =
   | { kind: "frame-copied"; onDismiss: () => void }
   | { kind: "looping"; regionIndex: number; regionColor: string; onStop: () => void }
   | { kind: "scrubbing"; time: number }
+  /** A change worth a one-click way back (e.g. Clear all). */
+  | { kind: "undoable"; message: string; onUndo: () => void; onDismiss: () => void }
   /** A region being marked with Set In / Set Out; commits once in < out. */
   | { kind: "draft"; inSecs: number | null; outSecs: number | null };
 
@@ -129,6 +131,14 @@ function StatusContentView({ content }: { content: StatusContent }) {
       );
     case "scrubbing":
       return <Row tone="muted" icon={SVG.scrub} text={`Scrubbing · ${fmtTime(content.time)}`} />;
+    case "undoable":
+      return (
+        <Row tone="muted" icon={SVG.check} text={content.message}
+             actions={[
+               { label: "Undo", onClick: content.onUndo, title: "Undo (Ctrl+Z)" },
+               { label: SVG.close, onClick: content.onDismiss, title: "Dismiss" },
+             ]} />
+      );
     case "draft":
       return (
         <Row tone="accent" icon={SVG.marks}

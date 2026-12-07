@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import {
   GLOBAL_ACTIONS,
+  REDO_ALIAS,
   matchesBinding,
   type ActionId,
   type Keybinds,
@@ -35,6 +36,11 @@ export function useGlobalKeybinds(args: {
           dispatch(action);
           return;
         }
+      }
+      // Nothing claimed the key: Ctrl+Y redoes, as elsewhere on Windows.
+      if (matchesBinding(e, REDO_ALIAS) && (phase.kind === "ready" || phase.kind === "exporting")) {
+        e.preventDefault();
+        dispatch("redo");
       }
     };
     window.addEventListener("keydown", onKey);

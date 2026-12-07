@@ -64,7 +64,8 @@ export function TipsModal(props: {
               <kbd className="tip-kbd">{formatKeybind(k.setIn)}</kbd> /{" "}
               <kbd className="tip-kbd">{formatKeybind(k.setOut)}</kbd>{" "}
               sets in / out. Drag a region's edges on the timeline to fine-tune;
-              new regions inherit the last region's crop and audio mix.
+              new regions inherit the last region's crop and audio mix.{" "}
+              <kbd className="tip-kbd">{formatKeybind(k.undo)}</kbd> undoes any edit.
             </TipCard>
 
             <TipCard title="Audio mix">

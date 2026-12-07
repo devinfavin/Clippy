@@ -62,6 +62,7 @@ import { useKeybindCapture } from "./hooks/use-keybind-capture";
 import { useKeyframeDraw } from "./hooks/use-keyframe-draw";
 import { useModalEscClose } from "./hooks/use-modal-esc-close";
 import { useProjectAutosave } from "./hooks/use-project-autosave";
+import { useUndoHistory, type EditSnapshot } from "./hooks/use-undo-history";
 import { useProxyProgress } from "./hooks/use-proxy-progress";
 import { useBackendPrefsPush } from "./hooks/use-backend-prefs-push";
 import { useReplayAutoStart } from "./hooks/use-replay-auto-start";
@@ -465,6 +466,29 @@ function Editor() {
     if (v.paused) v.play();
     else v.pause();
   }, []);
+
+  // Undo covers what the project file saves; history is per file and only
+  // starts once that file's saved project has been restored.
+  const applyEdit = useCallback((s: EditSnapshot) => {
+    setRegions(s.regions);
+    setTrackMix(s.trackMix);
+    setTrackColors(s.trackColors);
+    setTrackNames(s.trackNames);
+    const exists = (id: string | null) => id != null && s.regions.some((r) => r.id === id);
+    setActiveRegionId((id) => (exists(id) ? id : null));
+    setCropEditingRegionId((id) => (exists(id) ? id : null));
+  }, []);
+  // undo/redo are stable callbacks; depend on them, not the returned object.
+  const { undo, redo } = useUndoHistory({
+    scope: srcPath != null && projectLoadedFor === srcPath ? srcPath : null,
+    state: { regions, trackMix, trackColors, trackNames },
+    apply: applyEdit,
+  });
+  // "Cleared N regions — Undo" in the strip after Clear all.
+  const [clearedCount, setClearedCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (regions.length > 0) setClearedCount(null);
+  }, [regions]);
 
   useProjectAutosave({
     srcPath,
@@ -1271,6 +1295,8 @@ function Editor() {
       case "loopRegion": toggleLoopRegion(); break;
       case "cropRegion": cropCurrentRegion(); break;
       case "saveFrame": saveCurrentFrame(); break;
+      case "undo": undo(); break;
+      case "redo": redo(); break;
       default: {
         // Region jumps: jumpRegion1..jumpRegion9 → seek to that region's in.
         const m = action.match(/^jumpRegion(\d)$/);
@@ -1282,7 +1308,7 @@ function Editor() {
         break;
       }
     }
-  }, [handleOpen, playPause, stepFrames, seek, duration, setIn, setOut, handleExport, toggleLoopRegion, regions, cropCurrentRegion, saveCurrentFrame]);
+  }, [handleOpen, playPause, stepFrames, seek, duration, setIn, setOut, handleExport, toggleLoopRegion, regions, cropCurrentRegion, saveCurrentFrame, undo, redo]);
   useGlobalKeybinds({ keybinds, listeningAction, phase, dispatch: dispatchKeybind });
   useKeybindCapture({
     active: keybindsOpen && settingsTab === "keyboard",
@@ -1553,6 +1579,17 @@ function Editor() {
     if (draftIn != null || draftOut != null) {
       return { kind: "draft", inSecs: draftIn, outSecs: draftOut };
     }
+    if (clearedCount != null) {
+      return {
+        kind: "undoable",
+        message: `Cleared ${clearedCount} region${clearedCount === 1 ? "" : "s"}`,
+        onUndo: () => {
+          setClearedCount(null);
+          undo();
+        },
+        onDismiss: () => setClearedCount(null),
+      };
+    }
     if (lastExport) {
       return {
         kind: "export-done",
@@ -1597,6 +1634,8 @@ function Editor() {
     proxySrc,
     draftIn,
     draftOut,
+    clearedCount,
+    undo,
     loadFile,
     frameToast,
     isScrubbing,
@@ -2061,15 +2100,8 @@ function Editor() {
             className="mark-secondary"
             onClick={() => {
               // Disabled-on-empty so a stray click on a fresh clip does
-              // nothing. Confirm at 2+ regions so an accidental click
-              // doesn't quietly nuke real work; a single region or a draft
-              // alone is cheap enough to skip the prompt.
-              if (regions.length >= 2) {
-                const ok = window.confirm(
-                  `Clear all ${regions.length} regions? This can't be undone (the project autosave will pick up the empty state).`
-                );
-                if (!ok) return;
-              }
+              // nothing. No confirm: the strip offers Undo instead.
+              if (regions.length > 0) setClearedCount(regions.length);
               clearAllRegions();
             }}
             disabled={
