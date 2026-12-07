@@ -1,4 +1,7 @@
-import { memo } from "react";
+import { memo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { formatKeybind, loadKeybinds } from "./keybinds";
+import { logErr } from "./logErr";
 import { useReplayStatus } from "./useReplayState";
 
 /**
@@ -18,11 +21,14 @@ import { useReplayStatus } from "./useReplayState";
  *
  * Clicking the pill fires `onClick`, which the parent wires to the settings
  * modal so the user can configure the buffer without hunting for the gear.
+ * While a game is being captured, a Save button next to it saves the buffer
+ * the same way the hotkey does (overlay, chime and "when saved" all apply).
  */
 export const ReplayStatusPill = memo(ReplayStatusPillImpl);
 
 function ReplayStatusPillImpl(props: { onClick?: () => void }) {
   const status = useReplayStatus(500);
+  const [requested, setRequested] = useState(false);
 
   if (status.state === "Idle") return null;
 
@@ -56,15 +62,34 @@ function ReplayStatusPillImpl(props: { onClick?: () => void }) {
   const title = status.window_title ?? "";
   const where = title.trim().length > 0 ? truncate(title, 32) : "no game focused";
 
+  const saveNow = () => {
+    setRequested(true);
+    // Errors arrive as replay://save-error and show in the status strip.
+    invoke("replay_save")
+      .catch((e) => logErr("replay_save", e))
+      .finally(() => setRequested(false));
+  };
+
   return (
-    <button
-      className="replay-pill replay-pill-active"
-      onClick={props.onClick}
-      title={`Replay buffer recording · ${title || "no game focused"}\nClick to configure`}
-    >
-      <span className="replay-pill-dot" />
-      <span className="replay-pill-where">{where}</span>
-    </button>
+    <span className="replay-pill-group">
+      <button
+        className="replay-pill replay-pill-active"
+        onClick={props.onClick}
+        title={`Replay buffer recording · ${title || "no game focused"}\nClick to configure`}
+      >
+        <span className="replay-pill-dot" />
+        <span className="replay-pill-where">{where}</span>
+      </button>
+      <button
+        type="button"
+        className="replay-pill-save"
+        onClick={saveNow}
+        disabled={requested}
+        title={`Save the buffer now (${formatKeybind(loadKeybinds().saveReplay)} in-game)`}
+      >
+        Save
+      </button>
+    </span>
   );
 }
 

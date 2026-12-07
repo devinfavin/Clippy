@@ -1554,6 +1554,23 @@ button.btn-armed {
 
 /* Replay buffer status pill — sits in the footer hints row, only visible
    when the buffer is running. Color-coded so it's glanceable. */
+.replay-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.replay-pill-save {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--accent) 50%, var(--border-2));
+  background: var(--accent-tint);
+  color: var(--text-primary);
+  font-size: var(--fs-small);
+  font-weight: var(--w-medium);
+}
+.replay-pill-save:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--accent) 30%, var(--panel-2));
+}
 .replay-pill {
   display: inline-flex;
   align-items: center;

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { setTauriInvokeHandler } from "./test/setup";
 import { ReplayStatusPill } from "./ReplayStatusPill";
 import type { ReplayStatus } from "./useReplayState";
 
@@ -16,6 +17,9 @@ vi.mock("./useReplayState", async () => {
 });
 
 import { useReplayStatus } from "./useReplayState";
+
+/** The pill itself (an active pill also has a Save button). */
+const pill = () => screen.getAllByRole("button").find((b) => b.classList.contains("replay-pill"))!;
 
 function withStatus(s: ReplayStatus) {
   (useReplayStatus as unknown as ReturnType<typeof vi.fn>).mockReturnValue(s);
@@ -43,7 +47,7 @@ describe("ReplayStatusPill", () => {
       buffered_secs: 222,
     });
     render(<ReplayStatusPill />);
-    const btn = screen.getByRole("button");
+    const btn = pill();
     expect(btn).toHaveClass("replay-pill-active");
     expect(btn).toHaveTextContent("Valorant");
     // Buffered time was dropped in v0.2.3 — sessions are typically multi-hour
@@ -60,7 +64,7 @@ describe("ReplayStatusPill", () => {
       buffered_secs: 0,
     });
     render(<ReplayStatusPill />);
-    const btn = screen.getByRole("button");
+    const btn = pill();
     // 32-char limit with an ellipsis sentinel — don't pin exact text since
     // the truncate helper is private, but the original title must NOT be
     // rendered verbatim.
@@ -75,7 +79,7 @@ describe("ReplayStatusPill", () => {
       buffered_secs: 5,
     });
     render(<ReplayStatusPill />);
-    expect(screen.getByRole("button")).toHaveTextContent(/no game focused/i);
+    expect(pill()).toHaveTextContent(/no game focused/i);
   });
 
   it("shows 'saving…' label during Saving state", () => {
@@ -84,5 +88,22 @@ describe("ReplayStatusPill", () => {
     const btn = screen.getByRole("button");
     expect(btn).toHaveClass("replay-pill-saving");
     expect(btn).toHaveTextContent(/saving/i);
+  });
+
+  it("saves the buffer from the Save button while a game is captured", () => {
+    const calls: string[] = [];
+    setTauriInvokeHandler((cmd) => {
+      calls.push(cmd);
+    });
+    withStatus({ state: "Active", window_title: "Valorant", buffered_secs: 60 });
+    render(<ReplayStatusPill />);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(calls).toContain("replay_save");
+  });
+
+  it("offers Save only while a game is captured", () => {
+    withStatus({ state: "Watching" });
+    render(<ReplayStatusPill />);
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
 });
