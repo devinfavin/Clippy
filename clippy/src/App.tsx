@@ -108,6 +108,11 @@ function Editor() {
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
   const [srcPath, setSrcPath] = useState<string | null>(null);
+  // The source whose saved project has been read back; autosave waits for it.
+  const [projectLoadedFor, setProjectLoadedFor] = useState<string | null>(null);
+  // Bumped per loadFile so a superseded load stops at its next await
+  // instead of landing its results in the newer file.
+  const loadIdRef = useRef(0);
   const [proxyPath, setProxyPath] = useState<string | null>(null);
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -246,6 +251,8 @@ function Editor() {
 
   // ---- file open + proxy pipeline ----
   const loadFile = useCallback(async (selected: string) => {
+    const loadId = ++loadIdRef.current;
+    const superseded = () => loadId !== loadIdRef.current;
     openStartRef.current = {
       t0: performance.now(),
       name: selected.split(/[\\/]/).pop() ?? selected,
@@ -261,6 +268,7 @@ function Editor() {
       setLoopingRegionId(null);
 
       setSrcPath(selected);
+      setProjectLoadedFor(null);
       setProxyPath(null);
       setInfo(null);
       // Mark this clip as "kept" so the storage auto-cleanup spares it from
@@ -283,6 +291,7 @@ function Editor() {
       setPhase({ kind: "probing" });
 
       const probed = await invoke<VideoInfo>("probe_video", { path: selected });
+      if (superseded()) return;
       setInfo(probed);
 
       setPhase({ kind: "proxying", progress: 0, eta: null });
@@ -290,6 +299,7 @@ function Editor() {
         path: selected,
         info: probed,
       });
+      if (superseded()) return;
       setProxyPath(result.play_path);
       setProxyEncoder(result.strategy);
       setPhase({ kind: "ready" });
@@ -300,6 +310,7 @@ function Editor() {
         const saved = await invoke<ProjectState | null>("load_project", {
           srcPath: selected,
         });
+        if (superseded()) return;
         if (saved && Array.isArray(saved.regions)) {
           // Re-run sort so any out-of-order entries are tidied.
           const sorted = [...saved.regions].sort((a, b) => a.inSecs - b.inSecs);
@@ -315,8 +326,10 @@ function Editor() {
           setTrackNames(saved.trackNames as TrackNameOverrides);
         }
       } catch (err) {
+        if (superseded()) return;
         logErr("load_project", err);
       }
+      setProjectLoadedFor(selected);
 
       // Kick off waveform extraction per audio track in parallel. Doesn't block
       // ready state; bins arrive over time and the canvas redraws as they land.
@@ -355,6 +368,7 @@ function Editor() {
           logErr("probe_keyframes", err);
         });
     } catch (e) {
+      if (superseded()) return;
       setPhase({ kind: "error", message: String(e) });
     }
   }, []);
@@ -445,7 +459,14 @@ function Editor() {
     else v.pause();
   }, []);
 
-  useProjectAutosave({ srcPath, regions, trackMix, trackColors, trackNames });
+  useProjectAutosave({
+    srcPath,
+    loadedFor: projectLoadedFor,
+    regions,
+    trackMix,
+    trackColors,
+    trackNames,
+  });
 
   // Loop playback state (declared up here so seek/scrubTo can reference it
   // for the auto-stop-when-outside check below). The actual loop logic is
