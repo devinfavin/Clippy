@@ -10,7 +10,7 @@ use crate::proxy::{proxy_cache_key, proxy_dir};
 // regions array verbatim; that's the only thing that meaningfully survives
 // across sessions (everything else is either app-global or transient).
 
-fn project_path(app: &AppHandle, src_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn project_path(app: &AppHandle, src_path: &str) -> Result<PathBuf, String> {
     let key = proxy_cache_key(src_path)?;
     Ok(proxy_dir(app)?.join(format!("{}.project.json", &key[..32])))
 }

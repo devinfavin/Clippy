@@ -10,6 +10,7 @@ pub mod export;
 pub mod extract;
 pub mod ffmpeg;
 pub mod helpers;
+pub mod library;
 pub mod media_server;
 pub mod probe;
 pub mod project;
@@ -485,6 +486,10 @@ pub fn run() {
             replay::commands::replay_reset_save_dir,
             storage::storage_usage,
             storage::storage_list_replays,
+            storage::storage_set_starred,
+            library::library_clip_meta,
+            library::library_rename,
+            library::library_trash,
             storage::storage_mark_opened,
             storage::storage_prune,
             diag::clear_diagnostics_log,

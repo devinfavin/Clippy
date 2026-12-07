@@ -73,7 +73,7 @@ fn saved_replays_stats(dir: &Path) -> (u64, u64) {
     (bytes, count)
 }
 
-fn is_video_file(name: &str) -> bool {
+pub(crate) fn is_video_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".mp4")
         || lower.ends_with(".mkv")
@@ -91,6 +91,8 @@ pub struct SavedReplay {
     pub name: String,
     pub size_bytes: u64,
     pub modified_secs: i64,
+    /// Starred in the clips library: never removed by automatic cleanup.
+    pub starred: bool,
 }
 
 /// List saved replays in the user's save dir, newest-first. Bounded by
@@ -107,6 +109,7 @@ pub fn storage_list_replays(
     let Ok(entries) = std::fs::read_dir(&save_dir) else {
         return Ok(Vec::new());
     };
+    let starred = read_index(&starred_index_path(&app)?);
     let mut out: Vec<SavedReplay> = Vec::new();
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else {
@@ -125,8 +128,10 @@ pub fn storage_list_replays(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let path = entry.path();
         out.push(SavedReplay {
-            path: entry.path().to_string_lossy().into_owned(),
+            starred: starred.contains(&index_key(&path)),
+            path: path.to_string_lossy().into_owned(),
             name,
             size_bytes: meta.len(),
             modified_secs,
@@ -172,12 +177,28 @@ pub fn storage_usage(app: AppHandle) -> Result<StorageUsage, String> {
 /// where available) paths the user has loaded into the editor at least once.
 /// The pruner consults this set so the "delete unkept replays" policy spares
 /// anything the user has bothered to look at.
-fn opened_index_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn opened_index_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     Ok(dir.join("opened-replays.json"))
 }
 
-fn read_opened_index(path: &Path) -> HashSet<String> {
+/// Clips starred in the library — same format as the opened index. The
+/// pruner never removes them.
+pub(crate) fn starred_index_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("starred-replays.json"))
+}
+
+/// How a clip is keyed in the indexes: canonical path where it resolves
+/// (so paths compare consistently), else the path as given.
+pub(crate) fn index_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(crate) fn read_index(path: &Path) -> HashSet<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return HashSet::new();
     };
@@ -187,7 +208,7 @@ fn read_opened_index(path: &Path) -> HashSet<String> {
     v.into_iter().collect()
 }
 
-fn write_opened_index(path: &Path, set: &HashSet<String>) -> Result<(), String> {
+pub(crate) fn write_index(path: &Path, set: &HashSet<String>) -> Result<(), String> {
     let v: Vec<&String> = set.iter().collect();
     let json = serde_json::to_string(&v).map_err(|e| format!("encode opened-index: {e}"))?;
     // Write to a sibling .tmp then rename — POSIX rename is atomic and
@@ -205,7 +226,7 @@ fn write_opened_index(path: &Path, set: &HashSet<String>) -> Result<(), String> 
 #[tauri::command]
 pub fn storage_mark_opened(app: AppHandle, path: String) -> Result<(), String> {
     let idx_path = opened_index_path(&app)?;
-    let mut set = read_opened_index(&idx_path);
+    let mut set = read_index(&idx_path);
     // Canonicalize when possible so paths compare consistently even if the
     // caller passed a relative or symlink'd form. Fall back to the raw
     // string when canonicalize fails (e.g. the file was deleted between
@@ -214,9 +235,73 @@ pub fn storage_mark_opened(app: AppHandle, path: String) -> Result<(), String> {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or(path);
     if set.insert(key) {
-        write_opened_index(&idx_path, &set)?;
+        write_index(&idx_path, &set)?;
     }
     Ok(())
+}
+
+/// Star or unstar a clip in the library.
+#[tauri::command]
+pub fn storage_set_starred(app: AppHandle, path: String, starred: bool) -> Result<(), String> {
+    let idx_path = starred_index_path(&app)?;
+    let mut set = read_index(&idx_path);
+    let key = index_key(Path::new(&path));
+    let changed = if starred {
+        set.insert(key)
+    } else {
+        set.remove(&key)
+    };
+    if changed {
+        write_index(&idx_path, &set)?;
+    }
+    Ok(())
+}
+
+/// A file the pruner may remove, with what its policy needs to know.
+#[derive(Clone, Copy)]
+struct PruneCandidate {
+    size: u64,
+    mtime: SystemTime,
+    opened: bool,
+    starred: bool,
+}
+
+/// Which candidates (by index) the cleanup policy removes:
+///   1. unkept cleanup — never-opened files older than `unkept_cutoff`;
+///   2. cap — then oldest-first until what's left fits under `cap`.
+///
+/// Starred files are never removed but still count toward the cap, so it
+/// stays a real budget for the folder.
+fn plan_prune(
+    files: &[PruneCandidate],
+    cap: Option<u64>,
+    unkept_cutoff: Option<SystemTime>,
+) -> Vec<usize> {
+    let mut victims: Vec<usize> = Vec::new();
+    if let Some(cutoff) = unkept_cutoff {
+        victims.extend(
+            (0..files.len())
+                .filter(|&i| !files[i].starred && !files[i].opened && files[i].mtime < cutoff),
+        );
+    }
+    if let Some(cap) = cap {
+        let mut total: u64 = (0..files.len())
+            .filter(|i| !victims.contains(i))
+            .map(|i| files[i].size)
+            .sum();
+        let mut oldest_first: Vec<usize> = (0..files.len())
+            .filter(|&i| !victims.contains(&i) && !files[i].starred)
+            .collect();
+        oldest_first.sort_by_key(|&i| files[i].mtime);
+        for i in oldest_first {
+            if total <= cap {
+                break;
+            }
+            victims.push(i);
+            total = total.saturating_sub(files[i].size);
+        }
+    }
+    victims
 }
 
 /// Result payload for `storage_prune`. `dry_run: true` returns the list of
@@ -251,13 +336,13 @@ pub fn storage_prune(
     dry_run: bool,
 ) -> Result<StoragePruneResult, String> {
     let save_dir = crate::replay::load_save_dir(&app);
-    let idx_path = opened_index_path(&app)?;
-    let opened = read_opened_index(&idx_path);
+    let opened = read_index(&opened_index_path(&app)?);
+    let starred = read_index(&starred_index_path(&app)?);
     let now = SystemTime::now();
 
-    // Snapshot candidates with (path, size, mtime). Anything that fails to
-    // stat is silently skipped — the user can re-run after fixing perms.
-    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    // Snapshot candidates. Anything that fails to stat is silently skipped —
+    // the user can re-run after fixing perms.
+    let mut files: Vec<(PathBuf, PruneCandidate)> = Vec::new();
     let Ok(entries) = std::fs::read_dir(&save_dir) else {
         return Ok(StoragePruneResult {
             dry_run,
@@ -283,47 +368,27 @@ pub fn storage_prune(
         {
             continue;
         }
-        files.push((entry.path(), meta.len(), mtime));
+        let path = entry.path();
+        let key = index_key(&path);
+        let raw = path.to_string_lossy().into_owned();
+        files.push((
+            path,
+            PruneCandidate {
+                size: meta.len(),
+                mtime,
+                opened: opened.contains(&key) || opened.contains(&raw),
+                starred: starred.contains(&key),
+            },
+        ));
     }
 
-    let mut victims: Vec<(PathBuf, u64)> = Vec::new();
-
-    // Pass 1 — unkept cleanup. Spares anything the user has loaded into the
-    // editor at least once (via storage_mark_opened).
-    if let Some(days) = unkept_max_days {
-        if let Some(cutoff) = now.checked_sub(Duration::from_secs(days.saturating_mul(86_400))) {
-            files.retain(|(p, sz, mtime)| {
-                let raw = p.to_string_lossy().into_owned();
-                let canon = std::fs::canonicalize(p)
-                    .ok()
-                    .map(|c| c.to_string_lossy().into_owned());
-                let was_opened = opened.contains(&raw)
-                    || canon.as_ref().map(|c| opened.contains(c)).unwrap_or(false);
-                if !was_opened && *mtime < cutoff {
-                    victims.push((p.clone(), *sz));
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    // Pass 2 — cap enforcement. Oldest-first from what remains after Pass 1
-    // (so unkept-cleanup'd files don't get double-counted toward "still
-    // over cap"). Sized comparison is on saved_replays_bytes only — the
-    // cap policy can't delete cache or other buckets.
-    if let Some(cap) = cap_bytes {
-        files.sort_by_key(|(_, _, mtime)| *mtime);
-        let mut current_total: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
-        for (p, sz, _) in &files {
-            if current_total <= cap {
-                break;
-            }
-            victims.push((p.clone(), *sz));
-            current_total = current_total.saturating_sub(*sz);
-        }
-    }
+    let candidates: Vec<PruneCandidate> = files.iter().map(|(_, c)| *c).collect();
+    let unkept_cutoff = unkept_max_days
+        .and_then(|days| now.checked_sub(Duration::from_secs(days.saturating_mul(86_400))));
+    let victims: Vec<(PathBuf, u64)> = plan_prune(&candidates, cap_bytes, unkept_cutoff)
+        .into_iter()
+        .map(|i| (files[i].0.clone(), files[i].1.size))
+        .collect();
 
     let mut freed: u64 = 0;
     let mut paths: Vec<String> = Vec::with_capacity(victims.len());
@@ -422,5 +487,52 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(size: u64, age_days: u64, opened: bool, starred: bool) -> PruneCandidate {
+        PruneCandidate {
+            size,
+            mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 - age_days * 86_400),
+            opened,
+            starred,
+        }
+    }
+    const NOW: u64 = 1_000_000_000;
+    fn days_ago(d: u64) -> Option<SystemTime> {
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW - d * 86_400))
+    }
+
+    #[test]
+    fn unkept_cleanup_spares_opened_and_starred_clips() {
+        let files = [
+            file(10, 30, false, false), // old, never opened → removed
+            file(10, 30, true, false),  // opened
+            file(10, 30, false, true),  // starred
+            file(10, 1, false, false),  // recent
+        ];
+        assert_eq!(plan_prune(&files, None, days_ago(7)), vec![0]);
+    }
+
+    #[test]
+    fn cap_removes_oldest_unstarred_and_counts_starred_toward_it() {
+        let files = [
+            file(40, 10, true, true), // oldest, starred: kept, still counts
+            file(30, 9, true, false), // removed first
+            file(30, 8, true, false), // removed second
+            file(30, 1, true, false),
+        ];
+        // 130 total; cap 70 → drop 30 (→100), drop 30 (→70).
+        assert_eq!(plan_prune(&files, Some(70), None), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_cap_below_the_starred_total_removes_everything_else() {
+        let files = [file(50, 5, true, true), file(10, 4, true, false)];
+        assert_eq!(plan_prune(&files, Some(20), None), vec![1]);
     }
 }
