@@ -75,7 +75,7 @@ import { WindowControls } from "./components/WindowControls";
 import { EditorRail, type RailTab } from "./components/EditorRail";
 import { RegionsPanel } from "./components/RegionsPanel";
 import { CropPanel } from "./components/CropPanel";
-import { EmptyState } from "./components/EmptyState";
+import { ClipsLibrary } from "./components/ClipsLibrary";
 import "./App.css";
 
 import { Showcase } from "./Showcase";
@@ -111,6 +111,10 @@ function Editor() {
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
   const [srcPath, setSrcPath] = useState<string | null>(null);
+  // The clips library over an open clip (the Clippy logo); with no clip open
+  // it's always shown. The editor stays mounted underneath, so going back is
+  // instant.
+  const [libraryOpen, setLibraryOpen] = useState(false);
   // The source whose saved project has been read back; autosave waits for it.
   const [projectLoadedFor, setProjectLoadedFor] = useState<string | null>(null);
   // Bumped per loadFile so a superseded load stops at its next await
@@ -381,6 +385,28 @@ function Editor() {
     }
   }, []);
 
+  // Let go of the open clip and return to the library — used before the
+  // library renames or recycles it. Autosave writes any pending edit.
+  const closeFile = useCallback(() => {
+    loadIdRef.current += 1;
+    videoRef.current?.pause();
+    setSrcPath(null);
+    setProjectLoadedFor(null);
+    setProxyPath(null);
+    setInfo(null);
+    setRegions([]);
+    setDraftIn(null);
+    setDraftOut(null);
+    setTrackMix({});
+    setTrackColors({});
+    setTrackNames({});
+    setActiveRegionId(null);
+    setCropEditingRegionId(null);
+    setWaveforms(new Map());
+    setKeyframes(null);
+    setPhase({ kind: "idle" });
+  }, []);
+
   const handleOpen = useCallback(async () => {
     const selected = await openDialog({
       multiple: false,
@@ -419,7 +445,16 @@ function Editor() {
   useDragDropFile(loadFile, setIsDraggingFile);
   useReplayAutoStart();
   useBackendPrefsPush();
-  useReplaySavedToast(loadFile, setReplaySavedToast, setReplayError);
+  // A saved replay that opens in the editor should land in the editor, not
+  // behind the library.
+  const openSavedReplay = useCallback(
+    (path: string) => {
+      setLibraryOpen(false);
+      return loadFile(path);
+    },
+    [loadFile]
+  );
+  useReplaySavedToast(openSavedReplay, setReplaySavedToast, setReplayError);
   useProxyProgress(setPhase);
   useExportProgress(setPhase);
 
@@ -1340,6 +1375,8 @@ function Editor() {
 
   // ---- keyboard shortcuts ----
   const dispatchKeybind = useCallback((action: ActionId) => {
+    // The editor is hidden under the library: only Open makes sense there.
+    if (libraryOpen && action !== "openFile") return;
     switch (action) {
       case "openFile": handleOpen(); break;
       case "playPause": playPause(); break;
@@ -1366,7 +1403,7 @@ function Editor() {
         break;
       }
     }
-  }, [handleOpen, playPause, stepFrames, seek, duration, setIn, setOut, handleExport, toggleLoopRegion, regions, cropCurrentRegion, saveCurrentFrame, undo, redo]);
+  }, [handleOpen, playPause, stepFrames, seek, duration, setIn, setOut, handleExport, toggleLoopRegion, regions, cropCurrentRegion, saveCurrentFrame, undo, redo, libraryOpen]);
   useGlobalKeybinds({ keybinds, listeningAction, phase, dispatch: dispatchKeybind });
   useKeybindCapture({
     active: keybindsOpen && settingsTab === "keyboard",
@@ -1723,10 +1760,18 @@ function Editor() {
         />
       )}
       <header className="topbar" data-tauri-drag-region>
-        <div className="brand" title="Clippy" data-tauri-drag-region>
-          <div className="brand-mark" aria-hidden />
+        <button
+          type="button"
+          className="brand"
+          title="Clips library"
+          onClick={() => {
+            videoRef.current?.pause();
+            setLibraryOpen(true);
+          }}
+        >
+          <span className="brand-mark" aria-hidden />
           <span className="brand-name">Clippy</span>
-        </div>
+        </button>
         <button className="ghost" onClick={handleOpen} title={formatKeybind(keybinds.openFile)}>
           Open video…
         </button>
@@ -1824,14 +1869,23 @@ function Editor() {
         <WindowControls />
       </header>
 
-      {srcPath == null && phase.kind === "idle" ? (
-        <EmptyState
+      {(libraryOpen || (srcPath == null && phase.kind === "idle")) && (
+        <ClipsLibrary
           onOpenDialog={handleOpen}
-          onLoadPath={(p) => { void loadFile(p).catch((e) => logErr("recent clip open", e)); }}
+          onLoadPath={(p) => {
+            setLibraryOpen(false);
+            void loadFile(p).catch((e) => logErr("library clip open", e));
+          }}
           onOpenSettings={() => setKeybindsOpen(true)}
+          openPath={srcPath}
+          onBackToEditor={() => setLibraryOpen(false)}
+          onReleasePath={(p) => {
+            if (p === srcPath) closeFile();
+          }}
         />
-      ) : (
-      <>
+      )}
+      {!(srcPath == null && phase.kind === "idle") && (
+      <div className={`editor-shell${libraryOpen ? " is-hidden" : ""}`}>
       <div className="stage-wrap">
       <main className="stage">
         <div className="video-card">
@@ -2245,7 +2299,7 @@ function Editor() {
         })()}
       </footer>
       </section>{/* /.shell-bottom */}
-      </>
+      </div>
       )}
 
       {exportOpen && (
