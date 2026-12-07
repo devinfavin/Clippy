@@ -95,6 +95,10 @@ pub struct SavedReplay {
     pub starred: bool,
     /// The game a renamed replay came from (its name no longer says).
     pub game: Option<String>,
+    /// Loaded into the editor at least once (the opened index).
+    pub opened: bool,
+    /// Has saved edits (a project sidecar).
+    pub edited: bool,
 }
 
 /// List saved replays in the user's save dir, newest-first. Bounded by
@@ -112,6 +116,7 @@ pub fn storage_list_replays(
         return Ok(Vec::new());
     };
     let starred = read_index(&starred_index_path(&app)?);
+    let opened = read_index(&opened_index_path(&app)?);
     let games = read_clip_games(&clip_games_path(&app)?);
     let mut out: Vec<SavedReplay> = Vec::new();
     for entry in entries.flatten() {
@@ -133,10 +138,13 @@ pub fn storage_list_replays(
             .unwrap_or(0);
         let path = entry.path();
         let key = index_key(&path);
+        let path = path.to_string_lossy().into_owned();
         out.push(SavedReplay {
             starred: starred.contains(&key),
+            opened: opened.contains(&key),
+            edited: crate::project::project_path(&app, &path).is_ok_and(|p| p.exists()),
             game: games.get(&key).cloned(),
-            path: path.to_string_lossy().into_owned(),
+            path,
             name,
             size_bytes: meta.len(),
             modified_secs,

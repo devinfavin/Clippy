@@ -26,12 +26,26 @@ fn thumb_slots() -> &'static Semaphore {
     SLOTS.get_or_init(|| Semaphore::new(2))
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Clone, Default)]
 pub struct ClipMeta {
     pub duration_secs: Option<f64>,
-    /// Media-server URL of a 320 px-wide frame, when one could be made.
+    /// Media-server URL of a 480 px-wide frame, when one could be made.
     pub thumb_url: Option<String>,
+    /// Audio track names in stream order ("" for an unnamed track).
+    pub audio_tracks: Vec<String>,
 }
+
+/// What's kept on disk next to the thumbnail. An entry from an older
+/// version (no audio tracks, a 320 px thumbnail) is made again.
+#[derive(Serialize, Deserialize, Default)]
+struct CachedMeta {
+    #[serde(default)]
+    v: u32,
+    duration_secs: Option<f64>,
+    #[serde(default)]
+    audio_tracks: Vec<String>,
+}
+const META_VERSION: u32 = 2;
 
 /// Check that `path` is a video directly in the replay save folder.
 fn check_clip(app: &AppHandle, path: &str) -> Result<(), String> {
@@ -49,8 +63,8 @@ fn check_clip(app: &AppHandle, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Thumbnail and length for a clip, made once and cached next to the proxy
-/// cache (keyed like it, so an edited file gets a fresh one).
+/// Thumbnail, length and audio track names for a clip, made once and cached
+/// next to the proxy cache (keyed like it, so an edited file gets a fresh one).
 #[tauri::command]
 pub async fn library_clip_meta(
     app: AppHandle,
@@ -64,22 +78,25 @@ pub async fn library_clip_meta(
     let thumb = dir.join(format!("{}.jpg", &key[..32]));
     let info = dir.join(format!("{}.json", &key[..32]));
 
-    let cached =
-        || -> Option<ClipMeta> { serde_json::from_str(&std::fs::read_to_string(&info).ok()?).ok() };
+    let cached = || -> Option<CachedMeta> {
+        let m: CachedMeta = serde_json::from_str(&std::fs::read_to_string(&info).ok()?).ok()?;
+        (m.v == META_VERSION).then_some(m)
+    };
     let mut meta = cached();
     if meta.is_none() {
         let _slot = thumb_slots().acquire().await.map_err(|e| e.to_string())?;
         // Another request may have made it while this one waited.
         meta = cached();
         if meta.is_none() {
-            let duration_secs = probe_duration(Path::new(&path)).await;
+            let (duration_secs, audio_tracks) = probe_clip(Path::new(&path)).await;
             // Replays end on the moment that was saved, so take a frame
             // three-quarters in rather than the usual first-third.
             let at = duration_secs.map_or(1.0, |d| d * 0.75);
             make_thumb(Path::new(&path), at, &thumb).await;
-            let fresh = ClipMeta {
+            let fresh = CachedMeta {
+                v: META_VERSION,
                 duration_secs,
-                thumb_url: None,
+                audio_tracks,
             };
             if let Ok(json) = serde_json::to_string(&fresh) {
                 let _ = std::fs::write(&info, json);
@@ -87,33 +104,69 @@ pub async fn library_clip_meta(
             meta = Some(fresh);
         }
     }
-    let mut meta = meta.unwrap_or_default();
-    meta.thumb_url = if thumb.exists() {
+    let meta = meta.unwrap_or_default();
+    let thumb_url = if thumb.exists() {
         crate::media_server::register_file_url(app, server, thumb.to_string_lossy().into_owned())
             .await
             .ok()
     } else {
         None
     };
-    Ok(meta)
+    Ok(ClipMeta {
+        duration_secs: meta.duration_secs,
+        thumb_url,
+        audio_tracks: meta.audio_tracks,
+    })
 }
 
-async fn probe_duration(src: &Path) -> Option<f64> {
-    let out = tokio::process::Command::new(crate::replay::save::ffprobe_path().ok()?)
+/// Length and audio track names, from one ffprobe run.
+async fn probe_clip(src: &Path) -> (Option<f64>, Vec<String>) {
+    let Ok(ffprobe) = crate::replay::save::ffprobe_path() else {
+        return (None, Vec::new());
+    };
+    let Ok(out) = tokio::process::Command::new(ffprobe)
         .args([
             "-v",
             "error",
+            "-print_format",
+            "json",
             "-show_entries",
-            "format=duration",
-            "-of",
-            "default=nw=1:nk=1",
+            "format=duration:stream=codec_type:stream_tags=title,name",
         ])
         .arg(src)
         .creation_flags(NO_WINDOW)
         .output()
         .await
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    else {
+        return (None, Vec::new());
+    };
+    parse_probe(&out.stdout)
+}
+
+fn parse_probe(json: &[u8]) -> (Option<f64>, Vec<String>) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return (None, Vec::new());
+    };
+    let duration = v
+        .pointer("/format/duration")
+        .and_then(|d| d.as_str())
+        .and_then(|d| d.parse().ok());
+    let tracks = v
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|s| s.get("codec_type").and_then(|t| t.as_str()) == Some("audio"))
+        .map(|s| {
+            // MP4 saves carry the name under `name` (see probe.rs).
+            let tags = s.get("tags");
+            tags.and_then(|t| t.get("title").or_else(|| t.get("name")))
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    (duration, tracks)
 }
 
 async fn make_thumb(src: &Path, at_secs: f64, out: &Path) {
@@ -130,7 +183,7 @@ async fn make_thumb(src: &Path, at_secs: f64, out: &Path) {
             "-i",
         ])
         .arg(src)
-        .args(["-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", "-y"])
+        .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", "-y"])
         .arg(out)
         .creation_flags(NO_WINDOW)
         .output()
@@ -278,7 +331,22 @@ fn recycle(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_stem;
+    use super::{parse_probe, valid_stem};
+
+    /// Output of the bundled ffprobe for a two-track MP4 save.
+    #[test]
+    fn reads_length_and_track_names() {
+        let json = br#"{"programs":[],"stream_groups":[],"streams":[
+            {"codec_type":"video","tags":{}},
+            {"codec_type":"audio","tags":{"name":"Game"}},
+            {"codec_type":"audio","tags":{"title":"Sonar Chat"}},
+            {"codec_type":"audio"}],
+            "format":{"duration":"3.000000"}}"#;
+        let (d, tracks) = parse_probe(json);
+        assert_eq!(d, Some(3.0));
+        assert_eq!(tracks, ["Game", "Sonar Chat", ""]);
+        assert_eq!(parse_probe(b"not json"), (None, Vec::new()));
+    }
 
     /// Puts a small temp file in the Recycle Bin, so it's ignored by default:
     /// `cargo test --lib recycles -- --ignored`.
