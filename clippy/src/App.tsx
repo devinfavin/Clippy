@@ -63,6 +63,7 @@ import { useKeyframeDraw } from "./hooks/use-keyframe-draw";
 import { useModalEscClose } from "./hooks/use-modal-esc-close";
 import { useProjectAutosave } from "./hooks/use-project-autosave";
 import { useProxyProgress } from "./hooks/use-proxy-progress";
+import { useBackendPrefsPush } from "./hooks/use-backend-prefs-push";
 import { useReplayAutoStart } from "./hooks/use-replay-auto-start";
 import { useReplayHotkeyPush } from "./hooks/use-replay-hotkey-push";
 import { useReplaySavedToast } from "./hooks/use-replay-saved-toast";
@@ -410,6 +411,7 @@ function Editor() {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   useDragDropFile(loadFile, setIsDraggingFile);
   useReplayAutoStart();
+  useBackendPrefsPush();
   useReplaySavedToast(loadFile, setReplaySavedToast, setReplayError);
   useProxyProgress(setPhase);
   useExportProgress(setPhase);
