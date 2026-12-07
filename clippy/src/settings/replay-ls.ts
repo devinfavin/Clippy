@@ -14,9 +14,6 @@ export const LS = {
   processLoopback: "clippy-replay-process-loopback",
   appChannelsOn: "clippy-replay-app-channels-on",
   appRoutes: "clippy-replay-app-routes", // map: exe → "Chat" | "Media" | "Aux" | "none"
-  audioOpen: "clippy-replay-audio-section-open",
-  gamesOpen: "clippy-replay-games-section-open",
-  qualityOpen: "clippy-replay-quality-section-open",
   autoStart: "clippy-replay-auto-start",
   hideOnClose: "clippy-hide-on-close",
   diagVerbose: "clippy-diag-verbose",
@@ -37,7 +34,6 @@ export const LS = {
   overlaySuccessSound: "clippy-overlay-success-sound",   // bool
   overlayFailureSound: "clippy-overlay-failure-sound",   // bool
   overlayVolume: "clippy-overlay-volume",                // 0..100
-  notifyOpen: "clippy-replay-notify-section-open",
 } as const;
 
 export type OverlayPosition = "bottomRight" | "topRight" | "topLeft" | "bottomLeft";

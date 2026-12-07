@@ -40,6 +40,7 @@ import {
   APP_VERSION,
   KeyboardSettingsTab,
   SETTINGS_TABS,
+  isReplaySection,
   StorageSettingsTab,
   type SettingsTabId,
 } from "./settings";
@@ -2340,7 +2341,7 @@ function Editor() {
               </nav>
 
               <div className="modal-tab-content">
-                {settingsTab === "replay" && <ReplaySettings />}
+                {isReplaySection(settingsTab) && <ReplaySettings section={settingsTab} />}
                 {settingsTab === "keyboard" && (
                   <KeyboardSettingsTab
                     keybinds={keybinds}

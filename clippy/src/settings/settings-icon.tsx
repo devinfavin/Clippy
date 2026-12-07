@@ -2,7 +2,7 @@ import type { SettingsTabMeta } from "./index";
 
 /**
  * Tiny icon set for the Settings sidebar. One inline SVG per tab — kept here
- * rather than in a generic Icon component because (a) it's only four glyphs,
+ * rather than in a generic Icon component because (a) it's a handful of glyphs,
  * (b) the colored block wrapper is settings-specific, and (c) keeps the
  * settings module self-contained.
  */
@@ -32,6 +32,47 @@ function renderGlyph(k: SettingsTabMeta["iconKey"]) {
     strokeLinejoin: "round" as const,
   };
   switch (k) {
+    case "general":
+      // Two slider tracks.
+      return (
+        <svg {...common}>
+          <path d="M4 8h16M4 16h16" />
+          <circle cx="9" cy="8" r="2.2" fill="currentColor" />
+          <circle cx="15" cy="16" r="2.2" fill="currentColor" />
+        </svg>
+      );
+    case "audio":
+      // Speaker with one wave.
+      return (
+        <svg {...common}>
+          <path d="M4 10v4h4l5 4V6L8 10H4z" fill="currentColor" />
+          <path d="M16.5 9a4 4 0 010 6" />
+        </svg>
+      );
+    case "video":
+      // Film frame.
+      return (
+        <svg {...common}>
+          <rect x="3" y="5" width="18" height="14" rx="2" />
+          <path d="M10 9.5v5l4-2.5-4-2.5z" fill="currentColor" />
+        </svg>
+      );
+    case "games":
+      // Gamepad.
+      return (
+        <svg {...common}>
+          <path d="M7 8h10a4 4 0 014 4v1a3 3 0 01-5.2 2L14 13h-4l-1.8 2A3 3 0 013 13v-1a4 4 0 014-4z" />
+          <path d="M8 11v2M7 12h2" />
+        </svg>
+      );
+    case "overlay":
+      // Toast card in a corner of a screen.
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <rect x="11" y="12" width="7" height="5" rx="1" fill="currentColor" stroke="none" />
+        </svg>
+      );
     case "replay":
       // Filled record dot with halo ring.
       return (

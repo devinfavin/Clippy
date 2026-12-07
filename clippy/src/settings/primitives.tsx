@@ -92,6 +92,8 @@ export function Stepper(props: {
   max: number;
   step?: number;
   unit?: string;
+  /** Text shown instead of the number (e.g. "Off" at 0). */
+  display?: string;
 }) {
   const step = props.step ?? 1;
   const clamp = (n: number) => Math.max(props.min, Math.min(props.max, n));
@@ -105,8 +107,12 @@ export function Stepper(props: {
         aria-label="Decrease"
       >−</button>
       <span className="s-stepper-value mono">
-        {props.value}
-        {props.unit && <span className="s-stepper-unit">{props.unit}</span>}
+        {props.display ?? (
+          <>
+            {props.value}
+            {props.unit && <span className="s-stepper-unit">{props.unit}</span>}
+          </>
+        )}
       </span>
       <button
         type="button"

@@ -4,9 +4,9 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { useReplayStatus, isReplayRunning } from "./useReplayState";
 import { logErr } from "./logErr";
-import { Accordion } from "./settings/accordion";
 import { AudioDeviceGroups, MissingDevices } from "./settings/audio-device-groups";
 import { AppChannelList } from "./settings/app-channel-list";
+import type { ReplaySection } from "./settings";
 import {
   channelSpecs,
   exeName,
@@ -60,7 +60,36 @@ export type { EncoderPref, SaveBehavior, SystemInfo } from "./settings/replay-ty
 
 export const ReplaySettings = memo(ReplaySettingsImpl);
 
-function ReplaySettingsImpl() {
+const SECTION_HEADERS: Record<ReplaySection, { title: string; blurb: string }> = {
+  general: {
+    title: "General",
+    blurb: "How Clippy starts and closes, and what goes into its diagnostics log.",
+  },
+  replay: {
+    title: "Replay buffer",
+    blurb:
+      "Continuously captures the last few minutes of focused gameplay so you can save a clip after the fact. Press your save hotkey to write the buffer to an MP4.",
+  },
+  audio: {
+    title: "Audio",
+    blurb: "Which sounds end up in your clips, and on which tracks.",
+  },
+  video: {
+    title: "Video quality",
+    blurb: "How the buffer encodes video, and what that costs in memory and disk.",
+  },
+  games: {
+    title: "Games",
+    blurb:
+      "In per-window mode the buffer only records games on this list. Steam games are found automatically; add others (Battle.net, Riot, Epic, itch.io) below.",
+  },
+  overlay: {
+    title: "In-game overlay",
+    blurb: "The notice that appears over your game while a replay saves.",
+  },
+};
+
+function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
   const status = useReplayStatus(500);
   const isRunning = isReplayRunning(status);
 
@@ -111,11 +140,6 @@ function ReplaySettingsImpl() {
   const [gameSearch, setGameSearch] = useState("");
   const [addCountdown, setAddCountdown] = useState<number | null>(null);
 
-  // ----- accordion state — only Audio sources + Games tracked keep their
-  // accordion treatment after the Phase-7 retrofit. Quality and Overlay
-  // sections moved to flat SettingsGroups.
-  const [audioOpen, setAudioOpen] = useState<boolean>(() => lsBool(LS.audioOpen, false));
-  const [gamesOpen, setGamesOpen] = useState<boolean>(() => lsBool(LS.gamesOpen, false));
 
   // ----- in-game save-progress overlay settings -----
   const [overlayEnabled, setOverlayEnabled] = useState<boolean>(
@@ -189,50 +213,6 @@ function ReplaySettingsImpl() {
     }
   }, []);
 
-  // ----- replay save location -----
-  // Read from backend (which holds the canonical Mutex<PathBuf> state) so
-  // the displayed path always matches what `finish_save` will use.
-  const [saveDir, setSaveDirState] = useState<string>("");
-  const refreshSaveDir = useCallback(() => {
-    invoke<string>("replay_get_save_dir")
-      .then(setSaveDirState)
-      .catch(() => {});
-  }, []);
-  useEffect(() => { refreshSaveDir(); }, [refreshSaveDir]);
-
-  const browseSaveDir = useCallback(async () => {
-    try {
-      const picked = await openDialog({
-        directory: true,
-        multiple: false,
-        defaultPath: saveDir || undefined,
-      });
-      if (typeof picked === "string" && picked.length > 0) {
-        await invoke("replay_set_save_dir", { path: picked });
-        refreshSaveDir();
-      }
-    } catch (e) {
-      setError(String(e));
-    }
-  }, [saveDir, refreshSaveDir]);
-
-  const openSaveDir = useCallback(async () => {
-    if (!saveDir) return;
-    try {
-      await invoke("reveal_in_folder", { path: saveDir });
-    } catch (e) {
-      setError(String(e));
-    }
-  }, [saveDir]);
-
-  const resetSaveDir = useCallback(async () => {
-    try {
-      const def = await invoke<string>("replay_reset_save_dir");
-      setSaveDirState(def);
-    } catch (e) {
-      setError(String(e));
-    }
-  }, []);
 
   // ----- system info (one-shot probe) -----
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
@@ -308,12 +288,11 @@ function ReplaySettingsImpl() {
     }
   }, []);
 
-  // Fetch games on mount too (not just on open) so the collapsed accordion's
-  // entry-count summary is truthful; re-fetch on open picks up games added
-  // out-of-band (rescans, in-game adds) while the section was closed.
+  // Fetch on mount (the Audio tab needs the list to mark tracked games) and
+  // again on opening Games, to pick up games added out-of-band.
   useEffect(() => {
     refreshGames();
-  }, [gamesOpen, refreshGames]);
+  }, [section === "games", refreshGames]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Persistence.
   useEffect(() => { localStorage.setItem(LS.duration, String(durationSecs)); }, [durationSecs]);
@@ -344,8 +323,6 @@ function ReplaySettingsImpl() {
   useEffect(() => {
     localStorage.setItem(LS.appRoutes, JSON.stringify(appRoutes));
   }, [appRoutes]);
-  useEffect(() => { localStorage.setItem(LS.audioOpen, String(audioOpen)); }, [audioOpen]);
-  useEffect(() => { localStorage.setItem(LS.gamesOpen, String(gamesOpen)); }, [gamesOpen]);
   useEffect(() => { localStorage.setItem(LS.overlayEnabled, String(overlayEnabled)); }, [overlayEnabled]);
   useEffect(() => { localStorage.setItem(LS.overlayPosition, overlayPosition); }, [overlayPosition]);
   useEffect(() => { localStorage.setItem(LS.overlayHideMs, String(overlayHideMs)); }, [overlayHideMs]);
@@ -561,7 +538,7 @@ function ReplaySettingsImpl() {
   // Apps with audio open, refreshed while the Audio section is visible so
   // a newly launched app shows up without reopening Settings.
   useEffect(() => {
-    if (!audioOpen || !appChannelsOn) return;
+    if (section !== "audio" || !appChannelsOn) return;
     let alive = true;
     const load = () =>
       invoke<AudioApp[]>("replay_list_audio_apps")
@@ -575,7 +552,7 @@ function ReplaySettingsImpl() {
       alive = false;
       window.clearInterval(t);
     };
-  }, [audioOpen, appChannelsOn]);
+  }, [section, appChannelsOn]);
 
   // ----- derived -----
   const minutes = (durationSecs / 60).toFixed(1).replace(/\.0$/, "");
@@ -585,14 +562,11 @@ function ReplaySettingsImpl() {
   return (
     <section className="settings-tab-pane">
       <header>
-        <h3 className="settings-tab-pane-title">Replay buffer</h3>
-        <p className="settings-tab-pane-blurb">
-          Continuously captures the last few minutes of focused gameplay so you can
-          save a clip after the fact. Press your save hotkey to flush the buffer
-          to an MP4.
-        </p>
+        <h3 className="settings-tab-pane-title">{SECTION_HEADERS[section].title}</h3>
+        <p className="settings-tab-pane-blurb">{SECTION_HEADERS[section].blurb}</p>
       </header>
 
+      {section === "replay" && (<>
       {/* Big status / start-stop card at the top — answers "is it running?"
           at a glance and gives the primary action. */}
       <StatusCard tone={isRunning ? "good" : "info"}>
@@ -628,8 +602,11 @@ function ReplaySettingsImpl() {
         </button>
       </StatusCard>
 
+      </>)}
+
       {error && <div className="settings-error">{error}</div>}
 
+      {section === "general" && (
       <div>
         <SettingsLabel>App behavior</SettingsLabel>
         <SettingsGroup>
@@ -661,21 +638,23 @@ function ReplaySettingsImpl() {
           </SettingsRow>
         </SettingsGroup>
       </div>
+      )}
 
+      {section === "replay" && (
       <div>
         <SettingsLabel>Buffer</SettingsLabel>
         <SettingsGroup>
           <SettingsRow
-            title="Buffer duration"
-            subtitle="How many seconds Clippy keeps in memory before the save hotkey trims a clip."
+            title="Buffer length"
+            subtitle="How much gameplay Clippy keeps in memory; the save hotkey writes it to a clip."
           >
             <Stepper
-              value={durationSecs}
-              onChange={setDurationSecs}
-              min={60}
-              max={600}
-              step={30}
-              unit="s"
+              value={durationSecs / 60}
+              onChange={(m) => setDurationSecs(Math.round(m * 60))}
+              min={1}
+              max={10}
+              step={0.5}
+              unit=" min"
             />
           </SettingsRow>
           <SettingsRow
@@ -723,38 +702,13 @@ function ReplaySettingsImpl() {
               width={200}
             />
           </SettingsRow>
-          <SettingsRow
-            title="Save folder"
-            subtitle={<span className="mono">{saveDir || "(loading…)"}</span>}
-          >
-            <button
-              className="settings-secondary-btn"
-              onClick={openSaveDir}
-              disabled={!saveDir}
-              title="Open this folder in File Explorer"
-            >
-              Open
-            </button>
-            <button
-              className="settings-secondary-btn"
-              onClick={browseSaveDir}
-              title="Pick a different folder for saved replays"
-            >
-              Change…
-            </button>
-            <button
-              className="settings-secondary-btn"
-              onClick={resetSaveDir}
-              title="Restore the default (Videos\Clippy Replays)"
-            >
-              Reset
-            </button>
-          </SettingsRow>
         </SettingsGroup>
       </div>
+      )}
 
+      {section === "overlay" && (
       <div>
-        <SettingsLabel>In-game save overlay</SettingsLabel>
+        <SettingsLabel>Save notice</SettingsLabel>
         <SettingsGroup>
           <SettingsRow
             title="Show overlay on save"
@@ -819,26 +773,10 @@ function ReplaySettingsImpl() {
           </SettingsRow>
         </SettingsGroup>
       </div>
+      )}
 
-      {/* ---------------- Audio sources ---------------- */}
-      <Accordion
-        open={audioOpen}
-        onToggle={() => setAudioOpen((v) => !v)}
-        title="Audio sources"
-        summary={(() => {
-          const o = selectedAudioIds.size;
-          const m = selectedInputIds.size;
-          const c = appChannelsOn
-            ? channelSpecs(appRoutes, trackedExes).filter((s) => s.exes.length > 0).length
-            : 0;
-          const parts: string[] = [];
-          if (o === 0 && m === 0) parts.push("Default output (no devices selected)");
-          if (o > 0) parts.push(`${o} output${o === 1 ? "" : "s"}`);
-          if (m > 0) parts.push(`${m} mic${m === 1 ? "" : "s"}`);
-          if (c > 0) parts.push(`${c} app channel${c === 1 ? "" : "s"}`);
-          return parts.join(" · ");
-        })()}
-      >
+      {section === "audio" && (
+      <div className="settings-section-stack">
         <label className="settings-checkbox">
           <input
             type="checkbox"
@@ -953,8 +891,10 @@ function ReplaySettingsImpl() {
           isRunning={isRunning}
           onToggle={toggleInputDevice}
         />
-      </Accordion>
+      </div>
+      )}
 
+      {section === "video" && (<>
       <div>
         <SettingsLabel>Encoding</SettingsLabel>
         <SettingsGroup>
@@ -1105,17 +1045,10 @@ function ReplaySettingsImpl() {
         }
         sys={sysInfo}
       />
+      </>)}
 
-      {/* ---------------- Games allowlist ---------------- */}
-      <Accordion
-        open={gamesOpen}
-        onToggle={() => setGamesOpen((v) => !v)}
-        title="Games tracked"
-        summary={`${games.length} entr${games.length === 1 ? "y" : "ies"}`}
-      >
-        <p className="settings-section-blurb" style={{ marginTop: 0 }}>
-          The buffer only captures windows whose process is in this list. Steam games auto-detect; non-Steam games (Battle.net, Riot, Epic, itch.io builds) add them manually below.
-        </p>
+      {section === "games" && (
+      <div className="settings-section-stack">
 
         <div className="settings-row" style={{ flexWrap: "wrap" }}>
           <button className="settings-secondary-btn" onClick={rescanLaunchers}>
@@ -1151,7 +1084,8 @@ function ReplaySettingsImpl() {
           search={gameSearch}
           onRemove={removeGame}
         />
-      </Accordion>
+      </div>
+      )}
     </section>
   );
 }

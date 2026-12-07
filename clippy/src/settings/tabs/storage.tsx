@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   SelectField,
   SettingsGroup,
@@ -122,6 +123,34 @@ export function StorageSettingsTab() {
     setBusy(null);
   };
 
+  // The save folder lives here (it used to be duplicated in Replay buffer).
+  const [dirError, setDirError] = useState<string | null>(null);
+  const changeSaveDir = async () => {
+    setDirError(null);
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: usage?.save_dir || undefined,
+      });
+      if (typeof picked === "string" && picked.length > 0) {
+        await invoke("replay_set_save_dir", { path: picked });
+        refresh();
+      }
+    } catch (e) {
+      setDirError(String(e));
+    }
+  };
+  const resetSaveDir = async () => {
+    setDirError(null);
+    try {
+      await invoke<string>("replay_reset_save_dir");
+      refresh();
+    } catch (e) {
+      setDirError(String(e));
+    }
+  };
+
   // Stacked bar + legend ----------------------------------------------------
   const total = usage?.total_bytes ?? 0;
   const cap = capGb > 0 ? capGb * GB : 0;
@@ -194,13 +223,32 @@ export function StorageSettingsTab() {
         <SettingsGroup>
           <SettingsRow
             title="Save folder"
-            subtitle={<span className="mono">{usage?.save_dir ?? "…"}</span>}
+            subtitle={
+              <>
+                <span className="mono">{usage?.save_dir ?? "…"}</span>
+                {usage && (
+                  <> · {usage.saved_replays_count} clip{usage.saved_replays_count === 1 ? "" : "s"}</>
+                )}
+              </>
+            }
           >
-            <span className="mono s-row-stat">
-              {usage ? `${usage.saved_replays_count} clip${usage.saved_replays_count === 1 ? "" : "s"}` : "—"}
-            </span>
+            <button
+              className="settings-secondary-btn"
+              onClick={changeSaveDir}
+              title="Pick a different folder for saved replays"
+            >
+              Change…
+            </button>
+            <button
+              className="settings-secondary-btn"
+              onClick={resetSaveDir}
+              title="Restore the default folder (Videos\Clippy Replays)"
+            >
+              Reset
+            </button>
           </SettingsRow>
         </SettingsGroup>
+        {dirError && <div className="settings-error">{dirError}</div>}
       </div>
 
       <div>
@@ -220,7 +268,8 @@ export function StorageSettingsTab() {
               min={0}
               max={2000}
               step={50}
-              unit={capGb === 0 ? "" : " GB"}
+              unit=" GB"
+              display={capGb === 0 ? "Off" : undefined}
             />
           </SettingsRow>
           <SettingsRow

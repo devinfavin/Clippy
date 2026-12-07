@@ -2239,6 +2239,8 @@ button.btn-armed {
  * ---------------------------------------------------------- */
 .modal-tabbed {
   width: min(820px, calc(100% - 40px));
+  /* Fixed height: sized by content, the dialog jumped as tabs switched. */
+  height: min(680px, calc(100% - 60px));
   max-height: calc(100% - 60px);
   /* Force the modal to lay out as header + shell + footer; the shell
      gets the leftover height so its content area can scroll independently. */
@@ -2314,6 +2316,14 @@ button.btn-armed {
   padding: var(--s-4) var(--s-5);
   overflow-y: auto;
   min-height: 0;
+}
+/* A tab's body when it isn't a single SettingsGroup (Audio, Games):
+   labels, blurbs and groups stacked with the spacing an accordion body
+   used to give them. */
+.settings-section-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
 }
 
 /* Per-tab header pattern — replaces the old ALL-CAPS section labels. The
