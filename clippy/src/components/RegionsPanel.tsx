@@ -155,6 +155,18 @@ export function RegionsPanel(props: Props) {
                           </button>
                         );
                       })}
+                      {/* A speed outside the presets (older projects) still
+                          shows as the selected one rather than none. */}
+                      {!(speedSteps as readonly number[]).includes(speed) && (
+                        <button
+                          type="button"
+                          className="region-speed-pill active"
+                          title="Custom speed — pick a preset to change it"
+                          disabled
+                        >
+                          {speed}×
+                        </button>
+                      )}
                     </div>
                     <div className="region-row-bottom">
                       <button
