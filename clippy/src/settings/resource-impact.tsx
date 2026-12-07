@@ -132,7 +132,7 @@ export function ResourceImpact(props: {
             <span title="Hardware H.264 encoders detected">
               <strong>HW encoders:</strong>{" "}
               {sys.hw_encoders.length > 0
-                ? sys.hw_encoders.map(shortenEncoder).join(", ")
+                ? [...new Set(sys.hw_encoders.map(shortenEncoder))].join(", ")
                 : "none"}
             </span>
           </>

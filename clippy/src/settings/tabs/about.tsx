@@ -90,7 +90,7 @@ export function AboutTab(props: {
             <span className="mono s-row-stat">
               {sys
                 ? sys.hw_encoders.length > 0
-                  ? sys.hw_encoders.map(shortenEncoderAbout).join(", ")
+                  ? [...new Set(sys.hw_encoders.map(shortenEncoderAbout))].join(", ")
                   : "none detected"
                 : "probing…"}
             </span>
