@@ -4182,6 +4182,9 @@ button.btn-armed {
   justify-content: center;
   width: 26px;
   height: 26px;
+  /* The base button's 6px/12px padding leaves a 26px box no room for the
+     icon — it collapsed to 0 wide and the buttons rendered blank. */
+  padding: 0;
   background: var(--bg-base);
   border: 1px solid var(--border-subtle);
   color: var(--text-primary);
