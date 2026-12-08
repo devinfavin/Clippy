@@ -10,7 +10,7 @@ import { fmtTime, fmtMb, fmtEta } from "./formatters";
 export type StatusContent =
   | { kind: "error"; message: string; onDismiss?: () => void }
   | { kind: "phase"; label: string; progress?: number; etaSecs?: number | null }
-  | { kind: "export-done"; paths: string[]; onDismiss: () => void }
+  | { kind: "export-done"; paths: string[]; copied: boolean; onDismiss: () => void }
   | { kind: "replay-saved"; path: string; onOpen: () => void; onDismiss: () => void }
   | { kind: "frame-copied"; onDismiss: () => void }
   | { kind: "looping"; regionIndex: number; regionColor: string; onStop: () => void }
@@ -159,7 +159,14 @@ function StatusContentView({ content }: { content: StatusContent }) {
              actions={[{ label: SVG.close, onClick: content.onDismiss, title: "Dismiss" }]} />
       );
     case "export-done":
-      return <ExportDoneRow paths={content.paths} onDismiss={content.onDismiss} />;
+      return (
+        <ExportDoneRow
+          key={content.paths.join("|")}
+          paths={content.paths}
+          copied={content.copied}
+          onDismiss={content.onDismiss}
+        />
+      );
     case "replay-saved": {
       const fname = content.path.split(/[\\/]/).pop() ?? "replay";
       return (
@@ -177,7 +184,8 @@ function StatusContentView({ content }: { content: StatusContent }) {
   }
 }
 
-function ExportDoneRow(props: { paths: string[]; onDismiss: () => void }) {
+/** Keyed by its paths, so a new export starts from that export's `copied`. */
+function ExportDoneRow(props: { paths: string[]; copied: boolean; onDismiss: () => void }) {
   // File sizes are loaded async; show "…" until they arrive.
   const [sizes, setSizes] = useState<Record<string, number>>({});
   useEffect(() => {
@@ -198,14 +206,20 @@ function ExportDoneRow(props: { paths: string[]; onDismiss: () => void }) {
   const total = Object.values(sizes).reduce((s, n) => s + n, 0);
   const allLoaded = Object.keys(sizes).length === props.paths.length;
   const firstName = props.paths[0]?.split(/[\\/]/).pop() ?? "clip";
+  const many = props.paths.length > 1;
+  const [copied, setCopied] = useState(props.copied);
   const text =
-    props.paths.length === 1
-      ? `Exported ${firstName}${allLoaded ? ` · ${fmtMb(total)}` : ""}`
-      : `Exported ${props.paths.length} clips${allLoaded ? ` · ${fmtMb(total)} total` : ""}`;
+    (many
+      ? `Exported ${props.paths.length} clips${allLoaded ? ` · ${fmtMb(total)} total` : ""}`
+      : `Exported ${firstName}${allLoaded ? ` · ${fmtMb(total)}` : ""}`) +
+    (copied ? ` · copied, Ctrl+V to paste ${many ? "them" : "it"}` : "");
 
   const reveal = () => invoke("reveal_in_folder", { path: props.paths[0] }).catch(() => {});
-  const copyPaths = () => {
-    navigator.clipboard.writeText(props.paths.join("\n")).catch(() => {});
+  // The files themselves, as Explorer's Copy puts them — what Discord takes.
+  const copyFiles = () => {
+    invoke("copy_files_to_clipboard", { paths: props.paths })
+      .then(() => setCopied(true))
+      .catch(() => setCopied(false));
   };
 
   return (
@@ -215,7 +229,11 @@ function ExportDoneRow(props: { paths: string[]; onDismiss: () => void }) {
       text={text}
       actions={[
         { label: "Open folder", onClick: reveal, title: "Reveal first file in Explorer" },
-        { label: props.paths.length > 1 ? "Copy paths" : "Copy path", onClick: copyPaths, title: "Copy file path(s) to clipboard" },
+        {
+          label: many ? "Copy files" : "Copy file",
+          onClick: copyFiles,
+          title: "Copy to the clipboard again, to paste into Discord or a folder",
+        },
         { label: SVG.close, onClick: props.onDismiss, title: "Dismiss" },
       ]}
     />

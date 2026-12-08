@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 
 use crate::diag::diag;
@@ -1567,9 +1567,146 @@ pub async fn export_concat_gif(
     result
 }
 
+/// Where a quick export goes: the export folder, a path per suggested file
+/// name. A name already there is numbered ("name (2).mp4") rather than
+/// overwritten — the earlier file may already be pasted somewhere.
+#[tauri::command]
+pub fn quick_export_targets(app: AppHandle, names: Vec<String>) -> Result<Vec<String>, String> {
+    let dir = export_dir(&app).path;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    Ok(unique_targets(&dir, &names, |p| p.exists()))
+}
+
+/// The export folder: where quick exports go and the export dialog opens.
+#[derive(Serialize)]
+pub struct ExportDir {
+    path: PathBuf,
+    /// No folder picked: `Exports` in the replay folder, following it.
+    is_default: bool,
+}
+
+fn export_dir_pref_file(app: &AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app data dir: {e}"))?;
+    Ok(dir.join("export_dir.txt"))
+}
+
+fn export_dir(app: &AppHandle) -> ExportDir {
+    let picked = export_dir_pref_file(app)
+        .and_then(|f| std::fs::read_to_string(f).map_err(|e| e.to_string()))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if picked.is_empty() {
+        ExportDir {
+            path: crate::replay::load_save_dir(app).join("Exports"),
+            is_default: true,
+        }
+    } else {
+        ExportDir {
+            path: PathBuf::from(picked),
+            is_default: false,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn export_get_dir(app: AppHandle) -> ExportDir {
+    export_dir(&app)
+}
+
+/// Pick the export folder (Settings → Storage). Not the replay folder
+/// itself: exports there would be listed, and cleaned up, as replays.
+#[tauri::command]
+pub fn export_set_dir(app: AppHandle, path: String) -> Result<ExportDir, String> {
+    let p = PathBuf::from(path.trim());
+    if p.as_os_str().is_empty() {
+        return Err("The folder can't be empty.".into());
+    }
+    std::fs::create_dir_all(&p).map_err(|e| format!("Couldn't create {}: {e}", p.display()))?;
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same(&p, &crate::replay::load_save_dir(&app)) {
+        return Err(
+            "That's the replay folder — exports there would be listed and cleaned up as replays. Pick another folder (one inside it is fine)."
+                .into(),
+        );
+    }
+    let pref = export_dir_pref_file(&app)?;
+    if let Some(parent) = pref.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&pref, p.to_string_lossy().as_bytes())
+        .map_err(|e| format!("Couldn't save the setting: {e}"))?;
+    crate::diag(&app, format!("[export] export dir set to {}", p.display()));
+    Ok(export_dir(&app))
+}
+
+/// Show the export folder in Explorer, made first if nothing's been
+/// exported yet.
+#[tauri::command]
+pub fn export_open_dir(app: AppHandle) -> Result<(), String> {
+    let dir = export_dir(&app).path;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
+    crate::storage::reveal_in_folder(dir.to_string_lossy().into_owned())
+}
+
+/// Back to `Exports` in the replay folder.
+#[tauri::command]
+pub fn export_reset_dir(app: AppHandle) -> Result<ExportDir, String> {
+    if let Ok(pref) = export_dir_pref_file(&app) {
+        let _ = std::fs::remove_file(pref);
+    }
+    Ok(export_dir(&app))
+}
+
+fn unique_targets(dir: &Path, names: &[String], exists: impl Fn(&Path) -> bool) -> Vec<String> {
+    let mut taken: Vec<PathBuf> = Vec::new();
+    names
+        .iter()
+        .map(|name| {
+            // The renderer names the file, not the folder.
+            let name = Path::new(name)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "clip".into());
+            let (stem, ext) = match name.rsplit_once('.') {
+                Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+                _ => (name.clone(), String::new()),
+            };
+            let mut path = dir.join(&name);
+            let mut n = 2;
+            while exists(&path) || taken.contains(&path) {
+                path = dir.join(format!("{stem} ({n}){ext}"));
+                n += 1;
+            }
+            taken.push(path.clone());
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_export_names_never_overwrite() {
+        let dir = Path::new(r"C:\Clips\Exports");
+        let on_disk = [dir.join("a.mp4"), dir.join("a (2).mp4")];
+        let names = ["a.mp4", "b.gif", r"..\..\evil.mp4", "", "noext"].map(String::from);
+        let got = unique_targets(dir, &names, |p| on_disk.iter().any(|d| d == p));
+        let want = ["a (3).mp4", "b.gif", "evil.mp4", "clip", "noext"]
+            .map(|n| dir.join(n).to_string_lossy().into_owned());
+        assert_eq!(got, want);
+        // Two of the same name in one export get different files.
+        let twice = unique_targets(dir, &["c.mp4".into(), "c.mp4".into()], |_| false);
+        assert_eq!(twice[1], dir.join("c (2).mp4").to_string_lossy());
+    }
 
     // ---------- build_audio_filter_complex coverage ----------
     //

@@ -18,6 +18,7 @@ type StorageUsage = {
   other_bytes: number;
   total_bytes: number;
 };
+type ExportDir = { path: string; is_default: boolean };
 type StoragePruneResult = {
   freed_bytes: number;
   removed_count: number;
@@ -69,6 +70,15 @@ export function StorageSettingsTab() {
       .catch(() => setUsage(null));
   }, []);
   useEffect(() => { refresh(); }, [refresh]);
+  // Where quick exports go (and the export dialog opens). Its default lives
+  // in the save folder, so it's re-read when that changes.
+  const [exportDir, setExportDir] = useState<ExportDir | null>(null);
+  const refreshExportDir = useCallback(() => {
+    invoke<ExportDir>("export_get_dir")
+      .then(setExportDir)
+      .catch(() => setExportDir(null));
+  }, []);
+  useEffect(() => { refreshExportDir(); }, [refreshExportDir]);
 
   // Persist settings locally so the App.tsx startup prune can read them.
   useEffect(() => { localStorage.setItem(LS.capGb, String(capGb)); }, [capGb]);
@@ -136,6 +146,7 @@ export function StorageSettingsTab() {
       if (typeof picked === "string" && picked.length > 0) {
         await invoke("replay_set_save_dir", { path: picked });
         refresh();
+        refreshExportDir();
       }
     } catch (e) {
       setDirError(String(e));
@@ -146,9 +157,37 @@ export function StorageSettingsTab() {
     try {
       await invoke<string>("replay_reset_save_dir");
       refresh();
+      refreshExportDir();
     } catch (e) {
       setDirError(String(e));
     }
+  };
+  const changeExportDir = async () => {
+    setDirError(null);
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: exportDir?.path || undefined,
+      });
+      if (typeof picked === "string" && picked.length > 0) {
+        setExportDir(await invoke<ExportDir>("export_set_dir", { path: picked }));
+      }
+    } catch (e) {
+      setDirError(String(e));
+    }
+  };
+  const resetExportDir = async () => {
+    setDirError(null);
+    try {
+      setExportDir(await invoke<ExportDir>("export_reset_dir"));
+    } catch (e) {
+      setDirError(String(e));
+    }
+  };
+  const openExportDir = () => {
+    setDirError(null);
+    invoke("export_open_dir").catch((e) => setDirError(String(e)));
   };
 
   // Stacked bar + legend ----------------------------------------------------
@@ -164,7 +203,7 @@ export function StorageSettingsTab() {
       <header>
         <h3 className="settings-tab-pane-title">Storage</h3>
         <p className="settings-tab-pane-blurb">
-          Where Clippy saves your replays, and how much disk it's using. Cap +
+          Where Clippy saves your replays and exports, and how much disk it's using. Cap +
           auto-cleanup let you keep things tidy without thinking about it.
         </p>
       </header>
@@ -243,6 +282,41 @@ export function StorageSettingsTab() {
               className="settings-secondary-btn"
               onClick={resetSaveDir}
               title="Restore the default folder (Videos\Clippy Replays)"
+            >
+              Reset
+            </button>
+          </SettingsRow>
+          <SettingsRow
+            title="Export folder"
+            subtitle={
+              <>
+                <span className="mono">{exportDir?.path ?? "…"}</span>
+                {" · "}
+                {exportDir?.is_default
+                  ? "quick exports land here, inside the save folder"
+                  : "quick exports land here"}
+              </>
+            }
+          >
+            <button
+              className="settings-secondary-btn"
+              onClick={openExportDir}
+              title="Show the export folder in File Explorer"
+            >
+              Open
+            </button>
+            <button
+              className="settings-secondary-btn"
+              onClick={changeExportDir}
+              title="Pick the folder exports go to. The Export dialog opens here too."
+            >
+              Change…
+            </button>
+            <button
+              className="settings-secondary-btn"
+              onClick={resetExportDir}
+              disabled={!exportDir || exportDir.is_default}
+              title="Back to the Exports folder inside the save folder"
             >
               Reset
             </button>

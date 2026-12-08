@@ -3,10 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   cropsEqual,
-  GIF_DEFAULT_RESOLUTION,
   newRegionId,
   regionDisplayName,
-  SIZE_PRESETS,
   resolveRegionColor,
   trackMixIsDefault,
   trackMixToBackend,
@@ -26,6 +24,7 @@ import {
 } from "./types";
 import { fmtTime } from "./formatters";
 import { logDiag, logErr } from "./logErr";
+import { loadExportPrefs, saveExportPrefs } from "./export-prefs";
 import {
   DEFAULT_KEYBINDS,
   formatKeybind,
@@ -186,12 +185,14 @@ function Editor() {
   // Tips modal — opened by the "?" button in the topbar.
   const [tipsOpen, setTipsOpen] = useState(false);
 
-  // Export modal state
+  // Export modal state. The choices are remembered across sessions, and
+  // quick export uses them without showing the modal.
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportSize, setExportSize] = useState<SizeLimit>(SIZE_PRESETS[0]);
-  const [exportMode, setExportMode] = useState<ExportMode>("separate");
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("mp4");
-  const [exportPreserveTracks, setExportPreserveTracks] = useState(false);
+  const [savedExportPrefs] = useState(loadExportPrefs);
+  const [exportSize, setExportSize] = useState<SizeLimit>(savedExportPrefs.size);
+  const [exportMode, setExportMode] = useState<ExportMode>(savedExportPrefs.mode);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>(savedExportPrefs.format);
+  const [exportPreserveTracks, setExportPreserveTracks] = useState(savedExportPrefs.preserveTracks);
   // Per-track mute + volume for multi-audio sources. Persisted with project.
   const [trackMix, setTrackMix] = useState<TrackMix>({});
   // Per-track color overrides (palette-slot per stream-index). User picks via
@@ -200,9 +201,19 @@ function Editor() {
   // Per-track user-renamed labels (click track name in the mixer to edit).
   const [trackNames, setTrackNames] = useState<TrackNameOverrides>({});
   const [exportGifResolution, setExportGifResolution] =
-    useState<GifResolution>(GIF_DEFAULT_RESOLUTION);
-  // Post-export toast: list of files just produced.
-  const [lastExport, setLastExport] = useState<{ paths: string[] } | null>(null);
+    useState<GifResolution>(savedExportPrefs.gifResolution);
+  useEffect(() => {
+    saveExportPrefs({
+      format: exportFormat,
+      mode: exportMode,
+      size: exportSize,
+      preserveTracks: exportPreserveTracks,
+      gifResolution: exportGifResolution,
+    });
+  }, [exportFormat, exportMode, exportSize, exportPreserveTracks, exportGifResolution]);
+  // Post-export toast: the files just produced, and whether they made it
+  // onto the clipboard.
+  const [lastExport, setLastExport] = useState<{ paths: string[]; copied: boolean } | null>(null);
   const [replaySavedToast, setReplaySavedToast] = useState<string | null>(null);
   // Surfaces replay-buffer save failures (which are otherwise console-only) so
   // an in-game save that fails reaches the user via StatusStrip.
@@ -1102,22 +1113,54 @@ function Editor() {
       setNotice("No regions to export. Set in/out points first.");
       return;
     }
-    // Default mode based on what's available: stitch only makes sense for >1 clip.
-    if (collectClips().length <= 1) {
-      setExportMode("separate");
-    }
+    // Mode is ignored for a single clip, so a remembered "stitched" stays
+    // put for the next multi-region export.
     setExportOpen(true);
   }, [srcPath, collectClips]);
 
-  const runExport = useCallback(async () => {
+  // Every export goes on the clipboard as files, so Ctrl+V in Discord
+  // attaches it. A clipboard failure doesn't fail the export.
+  const finishExport = useCallback(async (paths: string[]) => {
+    let copied = true;
+    try {
+      await invoke("copy_files_to_clipboard", { paths });
+    } catch (e) {
+      copied = false;
+      logErr("copy_files_to_clipboard", e);
+    }
+    setPhase({ kind: "ready" });
+    setLastExport({ paths, copied });
+  }, []);
+
+  // Quick export (`quick`) skips both dialogs: the modal's remembered
+  // settings, and numbered names in the Exports folder for a save dialog.
+  const runExport = useCallback(async (quick: boolean) => {
     if (!srcPath) return;
+    if (phase.kind === "exporting") return;
     const clips = collectClips();
     if (clips.length === 0) {
-      setNotice("No regions to export.");
+      setNotice(quick ? "No regions to export. Set in/out points first." : "No regions to export.");
       return;
     }
     setExportOpen(false);
     setNotice(null);
+    const quickTargets = async (names: string[]): Promise<string[] | null> => {
+      try {
+        return await invoke<string[]>("quick_export_targets", { names });
+      } catch (e) {
+        setNotice(`Export failed: ${e}`);
+        return null;
+      }
+    };
+    // The save dialog opens in the export folder (Settings → Storage).
+    const inExportDir = async (name: string): Promise<string> => {
+      try {
+        const dir = await invoke<{ path: string }>("export_get_dir");
+        return `${dir.path.replace(/[\\/]+$/, "")}\\${name}`;
+      } catch {
+        return name;
+      }
+    };
 
     const baseName = srcPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "clip";
     const isStitched = exportMode === "stitched" && clips.length > 1;
@@ -1177,10 +1220,12 @@ function Editor() {
       const suggested = sized
         ? `${baseName}_stitched_${exportSize.mb}mb.${ext}`
         : `${baseName}_stitched.${ext}`;
-      const dest = await saveDialog({
-        defaultPath: suggested,
-        filters: [{ name: filterName, extensions: [ext] }],
-      });
+      const dest = quick
+        ? (await quickTargets([suggested]))?.[0]
+        : await saveDialog({
+            defaultPath: await inExportDir(suggested),
+            filters: [{ name: filterName, extensions: [ext] }],
+          });
       if (!dest) return;
 
       setPhase({ kind: "exporting", progress: 0, current: 1, total: 1 });
@@ -1222,8 +1267,7 @@ function Editor() {
             totalAudioTracks,
           });
         }
-        setPhase({ kind: "ready" });
-        setLastExport({ paths: [dest] });
+        await finishExport([dest]);
       } catch (e) {
         setPhase({ kind: "ready" });
         setNotice(`Export failed: ${e}`);
@@ -1233,24 +1277,30 @@ function Editor() {
 
     // Separate clips (or single clip)
     const sizeSuffix = sized ? `_${exportSize.mb}mb` : "";
-    const suggested =
-      clips.length === 1
-        ? `${baseName}_clip_${Math.round(clips[0].inSecs)}-${Math.round(clips[0].outSecs)}${sizeSuffix}.${ext}`
-        : `${baseName}_clip_1${sizeSuffix}.${ext}`;
-    const firstDest = await saveDialog({
-      defaultPath: suggested,
-      filters: [{ name: filterName, extensions: [ext] }],
-    });
-    if (!firstDest) return;
+    const clipName = (c: { inSecs: number; outSecs: number }) =>
+      `${baseName}_clip_${Math.round(c.inSecs)}-${Math.round(c.outSecs)}${sizeSuffix}.${ext}`;
 
     let outputPaths: string[];
-    if (clips.length === 1) {
-      outputPaths = [firstDest];
+    if (quick) {
+      const targets = await quickTargets(clips.map(clipName));
+      if (!targets) return;
+      outputPaths = targets;
     } else {
-      const re = new RegExp(`^(.*?)(?:_\\d+)?\\.${ext}$`, "i");
-      const m = firstDest.match(re);
-      const base = m ? m[1] : firstDest.replace(new RegExp(`\\.${ext}$`, "i"), "");
-      outputPaths = clips.map((_, idx) => `${base}_${idx + 1}.${ext}`);
+      const firstDest = await saveDialog({
+        defaultPath: await inExportDir(
+          clips.length === 1 ? clipName(clips[0]) : `${baseName}_clip_1${sizeSuffix}.${ext}`
+        ),
+        filters: [{ name: filterName, extensions: [ext] }],
+      });
+      if (!firstDest) return;
+      if (clips.length === 1) {
+        outputPaths = [firstDest];
+      } else {
+        const re = new RegExp(`^(.*?)(?:_\\d+)?\\.${ext}$`, "i");
+        const m = firstDest.match(re);
+        const base = m ? m[1] : firstDest.replace(new RegExp(`\\.${ext}$`, "i"), "");
+        outputPaths = clips.map((_, idx) => `${base}_${idx + 1}.${ext}`);
+      }
     }
 
     try {
@@ -1305,13 +1355,12 @@ function Editor() {
           });
         }
       }
-      setPhase({ kind: "ready" });
-      setLastExport({ paths: outputPaths });
+      await finishExport(outputPaths);
     } catch (e) {
       setPhase({ kind: "ready" });
       setNotice(`Export failed: ${e}`);
     }
-  }, [srcPath, collectClips, exportMode, exportSize, exportFormat, exportPreserveTracks, exportGifResolution, info, trackMix]);
+  }, [srcPath, phase.kind, collectClips, exportMode, exportSize, exportFormat, exportPreserveTracks, exportGifResolution, info, trackMix, finishExport]);
 
   // Alias for the keybind dispatcher.
   const handleExport = openExport;
@@ -1386,7 +1435,7 @@ function Editor() {
       clearFrameMode();
       if (!dest) return;
       await invoke("export_frame_png", { srcPath, timeSecs: t, outputPath: dest });
-      setLastExport({ paths: [dest] });
+      setLastExport({ paths: [dest], copied: false });
     } catch (e) {
       setNotice(`Couldn't save the frame: ${e}`);
     }
@@ -1406,6 +1455,7 @@ function Editor() {
       case "setIn": setIn(); break;
       case "setOut": setOut(); break;
       case "export": handleExport(); break;
+      case "quickExport": void runExport(true); break;
       case "loopRegion": toggleLoopRegion(); break;
       case "cropRegion": cropCurrentRegion(); break;
       case "saveFrame": saveCurrentFrame(); break;
@@ -1701,6 +1751,7 @@ function Editor() {
       return {
         kind: "export-done",
         paths: lastExport.paths,
+        copied: lastExport.copied,
         onDismiss: () => setLastExport(null),
       };
     }
@@ -1854,7 +1905,7 @@ function Editor() {
           className="btn primary"
           onClick={openExport}
           disabled={phase.kind !== "ready" || !srcPath || exportableCount === 0}
-          title={formatKeybind(keybinds.export)}
+          title={`${formatKeybind(keybinds.export)} · Quick export, no dialogs: ${formatKeybind(keybinds.quickExport)}`}
         >
           {exportableCount > 1 ? `Export ${exportableCount} regions…` : "Export…"}
         </button>
@@ -2357,7 +2408,7 @@ function Editor() {
           sourceHeight={info?.height ?? 0}
           sourceBitrateBps={info?.bit_rate_bps ?? null}
           onCancel={() => setExportOpen(false)}
-          onConfirm={runExport}
+          onConfirm={() => void runExport(false)}
         />
       )}
 

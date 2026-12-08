@@ -86,6 +86,22 @@ pub async fn copy_frame_to_clipboard(
     .map_err(|e| e.to_string())?
 }
 
+/// Put files on the clipboard the way Explorer's Copy does (CF_HDROP), so a
+/// Ctrl+V in Discord — or a folder — pastes the files themselves. Paths that
+/// don't exist are skipped; it fails only if none do.
+#[tauri::command]
+pub async fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("no files to copy".into());
+    }
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set().file_list(&paths).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Save a single frame at `time_secs` as a PNG at source resolution.
 #[tauri::command]
 pub async fn export_frame_png(
@@ -132,4 +148,29 @@ pub async fn export_frame_png(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Replaces whatever is on the clipboard, so it's ignored by default:
+    /// `cargo test --lib copies_files -- --ignored`.
+    #[test]
+    #[ignore]
+    fn copies_files_as_a_file_list() {
+        let p = std::env::temp_dir().join("clippy-clipboard-test.mp4");
+        std::fs::write(&p, b"x").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(super::copy_files_to_clipboard(vec![p
+            .to_string_lossy()
+            .into_owned()]))
+            .unwrap();
+        let back = arboard::Clipboard::new()
+            .unwrap()
+            .get()
+            .file_list()
+            .unwrap();
+        // A plain C:\ path, not \\?\-prefixed — some paste targets reject those.
+        assert_eq!(back, std::slice::from_ref(&p));
+        let _ = std::fs::remove_file(&p);
+    }
 }

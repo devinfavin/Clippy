@@ -17,6 +17,7 @@ export type ActionId =
   | "setIn"
   | "setOut"
   | "export"
+  | "quickExport"
   | "loopRegion"
   | "cropRegion"
   | "saveFrame"
@@ -52,6 +53,7 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   setIn: "Set in point",
   setOut: "Set out point",
   export: "Export selection",
+  quickExport: "Quick export",
   loopRegion: "Loop current region",
   cropRegion: "Crop current region",
   saveFrame: "Copy current frame",
@@ -104,6 +106,7 @@ export const ACTION_GROUPS: Record<ActionId, ActionGroup> = {
   saveReplay:   "capture",
   openFile:     "exports",
   export:       "exports",
+  quickExport:  "exports",
   saveFrame:    "exports",
 };
 
@@ -116,7 +119,8 @@ export const ACTION_DESCRIPTIONS: Record<ActionId, string> = {
   jumpEnd:      "Move the playhead to the end of the file.",
   setIn:        "Mark the start of a new region at the playhead.",
   setOut:       "Mark the end of the in-progress region.",
-  export:       "Open the export dialog with the current regions.",
+  export:       "Open the export dialog with the current regions. The exported file is copied to the clipboard.",
+  quickExport:  "Export the regions with the last export settings, no dialogs, to the export folder (Settings → Storage). The file is copied, ready to paste into Discord.",
   loopRegion:   "Toggle loop playback for the region under the playhead.",
   cropRegion:   "Open the crop overlay for the region under the playhead.",
   saveFrame:    "Copy the current frame to the clipboard; press again within 5 s for a PNG save dialog.",
@@ -144,6 +148,7 @@ export const DEFAULT_KEYBINDS: Keybinds = {
   setIn:        { key: "i" },
   setOut:       { key: "o" },
   export:       { key: "e", ctrl: true },
+  quickExport:  { key: "e", ctrl: true, shift: true },
   loopRegion:   { key: "l" },
   cropRegion:   { key: "c", shift: true },
   saveFrame:    { key: "s", shift: true },

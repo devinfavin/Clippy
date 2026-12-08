@@ -75,7 +75,10 @@ export function TipsModal(props: {
             </TipCard>
 
             <TipCard title="Export">
-              <kbd className="tip-kbd">{formatKeybind(k.export)}</kbd> opens the export dialog (MP4 / MP3 / GIF).
+              <kbd className="tip-kbd">{formatKeybind(k.export)}</kbd> opens the export dialog (MP4 / MP3 / GIF);{" "}
+              <kbd className="tip-kbd">{formatKeybind(k.quickExport)}</kbd> exports with its last settings
+              straight to your export folder (Settings → Storage). Either way the file is copied —
+              Ctrl+V pastes it into Discord.
               MP4 defaults to a single stereo track for universal playback;
               toggle <b>Preserve multi-track audio</b> to keep every track
               separate for NLE editing. Any volume or mute change (per-region
