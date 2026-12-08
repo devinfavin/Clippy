@@ -33,20 +33,34 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex as AsyncMutex;
 
-/// (Re)register the global save-replay hotkey.
+/// The save hotkey the OS currently has for us, and how the user wrote it.
+static SAVE_HOTKEY: Mutex<Option<(tauri_plugin_global_shortcut::Shortcut, String)>> =
+    Mutex::new(None);
+
+/// (Re)register the global save-replay hotkey. `Ok(true)` if it changed.
 ///
 /// `shortcut_str` is the Tauri `Shortcut::from_str` format ("Alt+F10",
-/// "Ctrl+Shift+S", etc.). Any previously-registered global shortcut is removed
-/// first so this is safe to call repeatedly when the user rebinds.
-fn register_save_hotkey(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {
+/// "Ctrl+Shift+S", etc.). Safe to call repeatedly: the binding already in
+/// place is left alone.
+///
+/// The new binding is registered before the old one is let go. The OS
+/// refuses a combination another app holds, and the old order (unregister
+/// everything, then register) turned that refusal into no save hotkey at
+/// all, with nothing but a log line to say so.
+fn register_save_hotkey(app: &AppHandle, shortcut_str: &str) -> Result<bool, String> {
     use std::str::FromStr;
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-    let parsed =
-        Shortcut::from_str(shortcut_str).map_err(|e| format!("parse '{shortcut_str}': {e}"))?;
+    let parsed = Shortcut::from_str(shortcut_str)
+        .map_err(|e| format!("\"{shortcut_str}\" isn't a usable hotkey ({e})"))?;
 
-    // We only ever have the one global shortcut for now — clear the slate.
-    let _ = app.global_shortcut().unregister_all();
+    let mut current = match SAVE_HOTKEY.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if current.as_ref().is_some_and(|(sc, _)| *sc == parsed) {
+        return Ok(false);
+    }
 
     let app_handle = app.clone();
     let shortcut_label = shortcut_str.to_string();
@@ -80,15 +94,34 @@ fn register_save_hotkey(app: &AppHandle, shortcut_str: &str) -> Result<(), Strin
                 }
             });
         })
-        .map_err(|e| format!("register: {e}"))?;
-    Ok(())
+        .map_err(|e| {
+            let kept = match current.as_ref() {
+                Some((_, old)) => format!("{old} is still the save hotkey"),
+                None => "there is no save hotkey right now".to_string(),
+            };
+            format!(
+                "Couldn't use {shortcut_str} as the save hotkey — another app may hold it ({e}). {kept}."
+            )
+        })?;
+    if let Some((old, _)) = current.take() {
+        let _ = app.global_shortcut().unregister(old);
+    }
+    *current = Some((parsed, shortcut_str.to_string()));
+    Ok(true)
 }
 
-/// Tauri command: rebind the save-replay global hotkey.
+/// Tauri command: rebind the save-replay global hotkey. An error is meant
+/// for the user: it says which binding is in force.
 #[tauri::command]
 fn replay_set_save_hotkey(app: AppHandle, shortcut: String) -> Result<(), String> {
-    register_save_hotkey(&app, &shortcut)?;
-    diag(&app, format!("[replay] save hotkey rebound to {shortcut}"));
+    match register_save_hotkey(&app, &shortcut) {
+        Ok(true) => diag(&app, format!("[replay] save hotkey rebound to {shortcut}")),
+        Ok(false) => {}
+        Err(e) => {
+            diag(&app, format!("[replay] save hotkey rebind FAILED: {e}"));
+            return Err(e);
+        }
+    }
     Ok(())
 }
 

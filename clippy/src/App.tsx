@@ -66,7 +66,7 @@ import { useUndoHistory, type EditSnapshot } from "./hooks/use-undo-history";
 import { useProxyProgress } from "./hooks/use-proxy-progress";
 import { useBackendPrefsPush } from "./hooks/use-backend-prefs-push";
 import { useReplayAutoStart } from "./hooks/use-replay-auto-start";
-import { useReplayHotkeyPush } from "./hooks/use-replay-hotkey-push";
+import { pushSaveHotkey, useReplayHotkeyPush } from "./hooks/use-replay-hotkey-push";
 import { useReplaySavedToast } from "./hooks/use-replay-saved-toast";
 import { useTimelineResize } from "./hooks/use-timeline-resize";
 import { HintKbd } from "./components/HintKbd";
@@ -197,8 +197,6 @@ function Editor() {
   // the user sees on the topbar.
   const updater = useUpdater();
 
-  useReplayHotkeyPush(keybinds.saveReplay);
-
   // Tips modal — opened by the "?" button in the topbar.
   const [tipsOpen, setTipsOpen] = useState(false);
 
@@ -239,6 +237,8 @@ function Editor() {
   // the strip like an error but leaves the editor usable — only a failed
   // load puts the phase into "error", which locks editing.
   const [notice, setNotice] = useState<string | null>(null);
+  // A refused save hotkey is shown: it says which binding still works.
+  useReplayHotkeyPush(keybinds.saveReplay, setNotice);
 
   // Waveforms: one Float32Array of peak amplitudes per audio track, keyed by
   // track index. Single-track sources end up with a single entry at key 0.
@@ -2584,11 +2584,7 @@ function Editor() {
                     // and the OS would keep whatever it has. Push it explicitly
                     // so a Reset always restores the default Alt+F10 binding.
                     const s = keybindToShortcutString(DEFAULT_KEYBINDS.saveReplay);
-                    if (s) {
-                      invoke("replay_set_save_hotkey", { shortcut: s }).catch((e) =>
-                        logErr("replay_set_save_hotkey", e)
-                      );
-                    }
+                    if (s) pushSaveHotkey(s, setNotice);
                   }}
                 >
                   Reset to defaults
