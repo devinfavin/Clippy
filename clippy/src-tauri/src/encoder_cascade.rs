@@ -32,8 +32,9 @@ pub(crate) async fn encoder_chain(app: &AppHandle) -> Vec<&'static str> {
     chain
 }
 
-/// Audio bitrate (in bps) used for size-targeted re-encoded exports. Subtracted
-/// from the size budget when calculating target video bitrate.
+/// Audio bitrate (in bps) of each audio stream in a size-targeted export.
+/// The export always encodes its audio at this rate, and the size budget
+/// reserves it per stream — see [`target_video_bitrate_bps`].
 pub(crate) const SIZED_AUDIO_BPS: u64 = 96_000;
 
 /// Encoder args for a fixed-bitrate (CBR-ish) re-encode targeting a specific
@@ -101,15 +102,16 @@ pub(crate) fn encoder_args_sized(encoder: &str, video_kbps: u64) -> Vec<String> 
 }
 
 /// Compute the video bitrate (bps) that should hit a target size in MB for a
-/// given clip duration, leaving a small safety margin and reserving the audio
-/// budget. Floors at 200 kbps to avoid outputs that look like a smear.
-pub(crate) fn target_video_bitrate_bps(target_mb: f64, duration_secs: f64) -> u64 {
+/// given clip duration, leaving a small safety margin and reserving
+/// `audio_bps` — the total across the output's audio streams — for audio.
+/// Floors at 200 kbps to avoid outputs that look like a smear.
+pub(crate) fn target_video_bitrate_bps(target_mb: f64, duration_secs: f64, audio_bps: u64) -> u64 {
     if duration_secs <= 0.0 {
         return 200_000;
     }
     let safety = 0.95_f64;
     let target_bytes = target_mb * 1024.0 * 1024.0 * safety;
-    let audio_bytes = (SIZED_AUDIO_BPS as f64) / 8.0 * duration_secs;
+    let audio_bytes = (audio_bps as f64) / 8.0 * duration_secs;
     let video_bytes = (target_bytes - audio_bytes).max(25_000.0);
     let bps = (video_bytes * 8.0 / duration_secs) as u64;
     bps.max(200_000)
@@ -176,5 +178,24 @@ pub(crate) fn encoder_args_high_quality(encoder: &str) -> Vec<&'static str> {
             "20",
         ],
         _ => vec!["-c:v", "libx264", "-preset", "medium", "-crf", "20"],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_budget_reserves_every_audio_stream() {
+        // 10 MB over 60 s: 95% of the bytes, less the audio, is the video's.
+        let total_bps = (10.0 * 1024.0 * 1024.0 * 0.95 * 8.0 / 60.0) as u64;
+        let one = target_video_bitrate_bps(10.0, 60.0, SIZED_AUDIO_BPS);
+        let three = target_video_bitrate_bps(10.0, 60.0, 3 * SIZED_AUDIO_BPS);
+        let none = target_video_bitrate_bps(10.0, 60.0, 0);
+        assert!(one.abs_diff(total_bps - 96_000) < 10, "{one}");
+        assert!(three.abs_diff(total_bps - 288_000) < 10, "{three}");
+        assert!(none.abs_diff(total_bps) < 10, "{none}");
+        // Video + audio never exceeds the budget.
+        assert!(three + 3 * SIZED_AUDIO_BPS <= total_bps);
     }
 }

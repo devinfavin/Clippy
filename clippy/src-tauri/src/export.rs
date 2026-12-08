@@ -130,6 +130,39 @@ struct AudioMux {
     downmix_to_stereo: bool,
 }
 
+impl AudioMux {
+    /// The same plan with stream-copied audio encoded instead. A plan that
+    /// already encodes, or has no audio, is returned as it is.
+    ///
+    /// For exports that can't take the source's audio as-is: a size target
+    /// (source bitrate is whatever the recorder used) and stitched segments
+    /// that must match each other. A single mapped track is also folded to
+    /// stereo 48 kHz, like every other encoded single stream; `0:a?` (every
+    /// track, kept separate) keeps each track's own layout.
+    fn encoded(mut self) -> AudioMux {
+        if self.needs_encode || self.maps.is_empty() {
+            return self;
+        }
+        self.needs_encode = true;
+        self.downmix_to_stereo = !self.maps_every_track();
+        self
+    }
+
+    /// `0:a?` — the preserve passthrough, one output stream per source track.
+    fn maps_every_track(&self) -> bool {
+        self.maps.len() == 1 && self.maps[0] == "0:a?"
+    }
+
+    /// How many audio streams the output will carry.
+    fn stream_count(&self, total_tracks: usize) -> usize {
+        if self.maps_every_track() {
+            total_tracks
+        } else {
+            self.maps.len()
+        }
+    }
+}
+
 /// Plan the audio side of an export.
 ///
 /// The governing rule: a **non-default mix always folds to one stereo
@@ -438,11 +471,16 @@ pub async fn export_clip_sized(
     // Effective output duration drives the bitrate calc — a 4× speed clip is a
     // quarter as long, so the same byte budget gives 4× the per-second bitrate.
     let effective_dur = duration / speed.unwrap_or(1.0).max(0.0001);
-    let video_bps = target_video_bitrate_bps(target_size_mb, effective_dur);
-    let video_kbps = video_bps / 1000;
     let vf = build_video_filter(crop, speed);
     let post_filters = build_audio_post_mix_filters(speed);
-    let mux = build_audio_filter_complex(&mix, total_tracks, &post_filters, preserve_multi_track);
+    // Audio is always encoded at the budgeted rate: stream-copied source
+    // audio (often 160-320k, times every preserved track) is what used to
+    // push these exports past the target.
+    let mux = build_audio_filter_complex(&mix, total_tracks, &post_filters, preserve_multi_track)
+        .encoded();
+    let audio_bps = SIZED_AUDIO_BPS * mux.stream_count(total_tracks) as u64;
+    let video_bps = target_video_bitrate_bps(target_size_mb, effective_dur, audio_bps);
+    let video_kbps = video_bps / 1000;
 
     let chain = encoder_chain(&app).await;
     let mut last_err = String::from("no encoders available");
@@ -552,18 +590,21 @@ pub async fn export_concat_sized(
     if total_duration < 0.05 {
         return Err("total duration too short".into());
     }
-    let video_bps = target_video_bitrate_bps(target_size_mb, total_duration);
-    let video_kbps = video_bps / 1000;
     let vf = build_video_filter(first.crop, first.speed);
     let post_filters = build_audio_post_mix_filters(first.speed);
     // Per-region mix wins; falls back to function-level mix.
     let active_mix: &[TrackGain] = first.mix.as_deref().unwrap_or(&mix);
+    // Always encoded at the budgeted rate — see export_clip_sized.
     let mux = build_audio_filter_complex(
         active_mix,
         total_tracks,
         &post_filters,
         preserve_multi_track,
-    );
+    )
+    .encoded();
+    let audio_bps = SIZED_AUDIO_BPS * mux.stream_count(total_tracks) as u64;
+    let video_bps = target_video_bitrate_bps(target_size_mb, total_duration, audio_bps);
+    let video_kbps = video_bps / 1000;
 
     // Write a concat list (forward slashes + escaped quotes for ffmpeg).
     let temp_dir = std::env::temp_dir().join("clippy");
@@ -1985,6 +2026,48 @@ mod tests {
                 assert!(!g.contains("anullsrc"), "unbounded source in graph: {g}");
             }
         }
+    }
+
+    // ----- size-targeted and stitched plans: no stream-copied audio -----
+
+    #[test]
+    fn encoded_turns_a_single_copied_track_into_stereo_aac() {
+        let mux = build_audio_filter_complex(&[], 1, "", false).encoded();
+        assert_eq!(mux.maps, vec!["0:a:0?"]);
+        assert!(mux.needs_encode && mux.downmix_to_stereo);
+        assert_eq!(mux.stream_count(1), 1);
+        let mut args: Vec<String> = Vec::new();
+        push_audio_output_args(&mut args, &mux, 96);
+        assert_eq!(args.join(" "), "-c:a aac -b:a 96k -ac 2 -ar 48000");
+    }
+
+    #[test]
+    fn encoded_preserve_keeps_tracks_apart_and_counts_them() {
+        let mux = build_audio_filter_complex(&[], 3, "", true).encoded();
+        assert_eq!(mux.maps, vec!["0:a?"]);
+        assert!(mux.needs_encode);
+        assert!(!mux.downmix_to_stereo, "preserved tracks keep their layout");
+        // One map argument, three output streams: the budget must see three.
+        assert_eq!(mux.stream_count(3), 3);
+    }
+
+    #[test]
+    fn encoded_leaves_other_plans_alone() {
+        for mux in [
+            build_audio_filter_complex(&[], 3, "", false),
+            build_audio_filter_complex(&[], 2, "atempo=2.0000", true),
+            build_audio_filter_complex(&[], 0, "", false),
+        ] {
+            assert_eq!(mux.clone().encoded(), mux);
+        }
+        assert_eq!(
+            build_audio_filter_complex(&[], 0, "", false).stream_count(0),
+            0
+        );
+        assert_eq!(
+            build_audio_filter_complex(&[], 2, "atempo=2.0000", true).stream_count(2),
+            2
+        );
     }
 
     // ----- stream-copy path -----
