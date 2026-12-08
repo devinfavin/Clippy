@@ -1187,7 +1187,10 @@ function Editor() {
       : null;
 
     const totalTracks = info?.audio_tracks.length ?? 0;
-    const totalAudioTracks = totalTracks > 0 ? totalTracks : null;
+    // The real count, 0 included: a source with no audio exports with none.
+    // (null made the backend assume one track, and a speed change then
+    // failed looking for it.)
+    const totalAudioTracks = info ? totalTracks : null;
     // Convert a TrackMix → backend payload. Returns null when the mix is at
     // defaults so the backend takes the fast single-track path.
     const mixToPayload = (m: TrackMix | undefined): Array<{ index: number; volume: number }> | null => {
