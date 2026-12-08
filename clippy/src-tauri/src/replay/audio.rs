@@ -336,6 +336,7 @@ mod windows_impl {
         reopen_backoff, same_pcm, stream_is_dead, AudioCodec, AudioDevice, AudioFormat,
         AudioPacket, EndpointKind, LOST_AFTER,
     };
+    use crate::replay::threads;
     use std::collections::VecDeque;
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::Arc;
@@ -594,9 +595,8 @@ mod windows_impl {
                 })
                 .map_err(|e| format!("spawn audio thread: {e}"))?;
 
-            let format = init_rx
-                .recv()
-                .map_err(|_| "audio thread died during init".to_string())?
+            // Bounded: opening an endpoint is a call into its driver.
+            let format = threads::reply_within(&init_rx, threads::INIT_LIMIT, "audio init")?
                 .map_err(|e| format!("audio init: {e}"))?;
 
             Ok(AudioCaptureHandle {
@@ -608,10 +608,9 @@ mod windows_impl {
 
         pub fn snapshot(&self) -> Result<Vec<AudioPacket>, String> {
             let (tx, rx) = mpsc::sync_channel(1);
-            self.cmd_tx
-                .send(AudioCmd::Snapshot(tx))
-                .map_err(|_| "audio channel closed".to_string())?;
-            rx.recv().map_err(|e| format!("audio snapshot: {e}"))?
+            threads::offer(&self.cmd_tx, AudioCmd::Snapshot(tx))
+                .map_err(|why| format!("audio thread is {why}"))?;
+            threads::reply_within(&rx, threads::TRACK_REPLY_LIMIT, "audio thread")?
         }
 
         pub fn format(&self) -> &AudioFormat {
@@ -619,19 +618,20 @@ mod windows_impl {
         }
 
         pub fn stop(mut self) {
-            let _ = self.cmd_tx.send(AudioCmd::Stop);
+            self.stop_thread();
+        }
+
+        fn stop_thread(&mut self) {
+            let _ = threads::offer(&self.cmd_tx, AudioCmd::Stop);
             if let Some(h) = self.join_handle.take() {
-                let _ = h.join();
+                threads::join_within(h, threads::STOP_LIMIT, "audio capture thread");
             }
         }
     }
 
     impl Drop for AudioCaptureHandle {
         fn drop(&mut self) {
-            let _ = self.cmd_tx.send(AudioCmd::Stop);
-            if let Some(h) = self.join_handle.take() {
-                let _ = h.join();
-            }
+            self.stop_thread();
         }
     }
 

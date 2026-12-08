@@ -15,6 +15,7 @@ use std::thread;
 use super::buffer::VideoPacket;
 use super::focus::{FocusEvent, FocusMonitor};
 use super::games::GameAllowlist;
+use super::threads::{join_within, offer, Joined, COORDINATOR_STOP_LIMIT};
 use super::worker::{AudioTrackSnapshot, WorkerPerf};
 use super::{ReplaySettings, ReplayStatus};
 use tauri::Manager;
@@ -190,9 +191,8 @@ impl Coordinator {
     /// with an error instead of hanging the caller forever.
     pub fn snapshot(&self) -> Result<SaveSnapshot, String> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(CoordEvent::Snapshot(tx))
-            .map_err(|_| "coordinator stopped".to_string())?;
+        offer(&self.cmd_tx, CoordEvent::Snapshot(tx))
+            .map_err(|why| format!("the capture coordinator is {why}"))?;
         match rx.recv_timeout(std::time::Duration::from_secs(30)) {
             Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(
@@ -209,7 +209,7 @@ impl Coordinator {
     /// stalled coordinator doesn't hang `get_diagnostics`.
     pub fn perf_snapshot(&self) -> Vec<WorkerPerfRow> {
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.cmd_tx.send(CoordEvent::PerfSnapshot(tx)).is_err() {
+        if offer(&self.cmd_tx, CoordEvent::PerfSnapshot(tx)).is_err() {
             return Vec::new();
         }
         rx.recv_timeout(std::time::Duration::from_millis(250))
@@ -233,21 +233,28 @@ impl Coordinator {
             .unwrap_or(false)
     }
 
+    /// Stop the coordinator and its workers. Called from `replay_stop` on
+    /// the main thread, so the wait is bounded: a coordinator still held up
+    /// by a stuck worker finishes its teardown on its own.
     pub fn stop(mut self) -> Result<(), String> {
-        let _ = self.cmd_tx.send(CoordEvent::Stop);
-        if let Some(h) = self.join_handle.take() {
-            h.join().map_err(|_| "coordinator panicked".to_string())?;
+        match self.stop_thread() {
+            Joined::Panicked => Err("coordinator panicked".to_string()),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    fn stop_thread(&mut self) -> Joined {
+        let _ = offer(&self.cmd_tx, CoordEvent::Stop);
+        match self.join_handle.take() {
+            Some(h) => join_within(h, COORDINATOR_STOP_LIMIT, "replay coordinator"),
+            None => Joined::Clean,
+        }
     }
 }
 
 impl Drop for Coordinator {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(CoordEvent::Stop);
-        if let Some(h) = self.join_handle.take() {
-            let _ = h.join();
-        }
+        self.stop_thread();
     }
 }
 

@@ -26,6 +26,7 @@ pub mod process_loopback;
 pub mod procs;
 pub mod save;
 pub mod sysinfo;
+pub(crate) mod threads;
 pub mod vproc;
 pub mod worker;
 

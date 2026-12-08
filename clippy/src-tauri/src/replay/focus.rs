@@ -101,7 +101,11 @@ mod windows_impl {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
             if let Some(h) = self.join_handle.take() {
-                let _ = h.join();
+                crate::replay::threads::join_within(
+                    h,
+                    crate::replay::threads::STOP_LIMIT,
+                    "focus hook thread",
+                );
             }
             if let Ok(mut slot) = event_tx_slot().lock() {
                 *slot = None;
@@ -115,7 +119,11 @@ mod windows_impl {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
             if let Some(h) = self.join_handle.take() {
-                let _ = h.join();
+                crate::replay::threads::join_within(
+                    h,
+                    crate::replay::threads::STOP_LIMIT,
+                    "focus hook thread",
+                );
             }
             if let Ok(mut slot) = event_tx_slot().lock() {
                 *slot = None;

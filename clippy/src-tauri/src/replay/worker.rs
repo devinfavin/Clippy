@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::audio::{AudioFormat, AudioPacket};
 use super::buffer::VideoPacket;
+use super::threads;
 use super::{ReplaySettings, ReplayStatus};
 
 /// What `Snapshot` returns: the video buffer plus zero or more audio tracks.
@@ -205,12 +206,11 @@ impl WorkerHandle {
     /// (video + every audio track this worker is capturing).
     pub fn snapshot(&self) -> Result<WorkerSnapshot, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(WorkerCmd::Snapshot(reply_tx))
-            .map_err(|e| format!("worker channel closed: {e}"))?;
-        reply_rx
-            .recv()
-            .map_err(|e| format!("snapshot reply: {e}"))?
+        threads::offer(&self.cmd_tx, WorkerCmd::Snapshot(reply_tx))
+            .map_err(|why| format!("the capture worker is {why}"))?;
+        // Bounded: a worker stuck in a driver call never answers, and the
+        // save must fail with an error instead of waiting on it forever.
+        threads::reply_within(&reply_rx, threads::WORKER_REPLY_LIMIT, "the capture worker")?
     }
 
     pub fn status(&self) -> ReplayStatus {
@@ -230,22 +230,28 @@ impl WorkerHandle {
             .unwrap_or(false)
     }
 
-    /// Consume the handle and stop the worker cleanly.
+    /// Consume the handle and stop the worker. Waits a bounded time: a
+    /// worker stuck in its encoder is left behind (see [`threads`]), and
+    /// ends by itself if it comes back, its command channel being closed.
     pub fn stop(mut self) -> Result<(), String> {
-        let _ = self.cmd_tx.send(WorkerCmd::Stop);
-        if let Some(h) = self.join_handle.take() {
-            h.join().map_err(|_| "worker thread panicked".to_string())?;
+        match self.stop_thread() {
+            threads::Joined::Panicked => Err("worker thread panicked".to_string()),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    fn stop_thread(&mut self) -> threads::Joined {
+        let _ = threads::offer(&self.cmd_tx, WorkerCmd::Stop);
+        match self.join_handle.take() {
+            Some(h) => threads::join_within(h, threads::WORKER_STOP_LIMIT, "replay worker"),
+            None => threads::Joined::Clean,
+        }
     }
 }
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(WorkerCmd::Stop);
-        if let Some(h) = self.join_handle.take() {
-            let _ = h.join();
-        }
+        self.stop_thread();
     }
 }
 
@@ -822,7 +828,6 @@ fn run_worker(
     // Encoder fires NeedInput before any input has been submitted. Pump events
     // once up front so the first real frame can be submitted immediately.
     let nowait = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT.0);
-    let block = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
 
     // Rolling perf counters. Reset every ~30s; published to `perf` mutex on
     // each rollup so `get_diagnostics` can read the latest snapshot without
@@ -1246,9 +1251,23 @@ fn run_worker(
         let _ = encoder.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         let _ = encoder.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
     }
+    //
+    // Polled against a deadline, never a blocking wait: a worker that bailed
+    // because its encoder stalled is draining that same encoder, and a
+    // blocking GetEvent here never returned. The thread then never exited,
+    // so the coordinator never replaced it and Stop hung on its join.
+    const DRAIN_LIMIT: Duration = Duration::from_millis(500);
+    let drain_deadline = Instant::now() + DRAIN_LIMIT;
     for _ in 0..512 {
-        let event = match unsafe { event_gen.GetEvent(block) } {
+        let event = match unsafe { event_gen.GetEvent(nowait) } {
             Ok(e) => e,
+            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                if Instant::now() >= drain_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             Err(_) => break,
         };
         let etype = unsafe { event.GetType() }.unwrap_or(0);

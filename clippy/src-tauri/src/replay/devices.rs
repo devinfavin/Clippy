@@ -110,7 +110,7 @@ impl Drop for DeviceSet {
     fn drop(&mut self) {
         drop(self.stop_tx.take());
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            super::threads::join_within(j, super::threads::STOP_LIMIT, "device track thread");
         }
     }
 }

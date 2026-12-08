@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use super::aac::AacEncoder;
 use super::audio::{AudioCaptureHandle, AudioCodec, AudioFormat, AudioPacket, PcmChunk};
 use super::mixbus::{pcm16, MixBus};
+use super::threads;
 use super::{ChannelSpec, GAME_CHANNEL};
 
 /// Mixed audio is released this far behind real time, so packets from a
@@ -117,9 +118,7 @@ impl ChannelCapture {
             .name(format!("clippy-channel-{}", spec.name))
             .spawn(move || run_channel(spec, extras, epoch, duration_secs, app, cmd_rx, init_tx))
             .map_err(|e| format!("spawn channel thread: {e}"))?;
-        let format = init_rx
-            .recv()
-            .map_err(|_| "channel thread died during init".to_string())??;
+        let format = threads::reply_within(&init_rx, threads::INIT_LIMIT, "channel init")??;
         Ok(Self {
             name,
             format,
@@ -139,7 +138,7 @@ impl ChannelCapture {
 
     /// Reassign the channel's apps; the ring keeps what's been recorded.
     pub fn set_exes(&self, exes: Vec<String>) {
-        let _ = self.cmd_tx.send(ChannelCmd::SetExes(exes));
+        let _ = threads::offer(&self.cmd_tx, ChannelCmd::SetExes(exes));
     }
 
     /// The channel's ring — AAC frames for the last `duration_secs` — with
@@ -147,12 +146,9 @@ impl ChannelCapture {
     /// comes back empty when nothing audible was recorded in that span.
     pub fn snapshot(&self, epoch: Instant) -> Result<Vec<AudioPacket>, String> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(ChannelCmd::Snapshot(tx))
-            .map_err(|_| "channel stopped".to_string())?;
-        let mut packets = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|e| format!("channel snapshot: {e}"))?;
+        threads::offer(&self.cmd_tx, ChannelCmd::Snapshot(tx))
+            .map_err(|why| format!("channel is {why}"))?;
+        let mut packets = threads::reply_within(&rx, threads::TRACK_REPLY_LIMIT, "channel")?;
         let shift = rebase_100ns(self.epoch, epoch);
         for p in &mut packets {
             p.pts += shift;
@@ -172,9 +168,9 @@ pub(super) fn rebase_100ns(from: Instant, to: Instant) -> i64 {
 
 impl Drop for ChannelCapture {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(ChannelCmd::Stop);
+        let _ = threads::offer(&self.cmd_tx, ChannelCmd::Stop);
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            threads::join_within(j, threads::STOP_LIMIT, "app channel thread");
         }
     }
 }
