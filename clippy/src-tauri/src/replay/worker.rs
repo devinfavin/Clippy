@@ -17,6 +17,38 @@ use super::buffer::VideoPacket;
 use super::threads;
 use super::{ReplaySettings, ReplayStatus};
 
+/// Errors from the capture loop's per-frame calls, gathered for the next
+/// rollup. These used to be dropped where they happened: a frame that
+/// wouldn't convert or an encoder refusing input showed up only as a lower
+/// number in the perf line, with nothing to say why. Logging each one would
+/// flood the log at up to a frame's rate, so each kind is counted and its
+/// first message kept.
+#[derive(Debug, Default)]
+struct ErrorTally {
+    kinds: Vec<(&'static str, u32, String)>,
+}
+
+impl ErrorTally {
+    fn note(&mut self, kind: &'static str, err: impl std::fmt::Display) {
+        match self.kinds.iter_mut().find(|(k, _, _)| *k == kind) {
+            Some((_, count, _)) => *count = count.saturating_add(1),
+            None => self.kinds.push((kind, 1, err.to_string())),
+        }
+    }
+
+    /// One line for everything noted since the last call, or `None`.
+    fn take_summary(&mut self) -> Option<String> {
+        if self.kinds.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = std::mem::take(&mut self.kinds)
+            .into_iter()
+            .map(|(kind, count, first)| format!("{kind} ×{count} (first: {first})"))
+            .collect();
+        Some(parts.join(" · "))
+    }
+}
+
 /// Rollup windows with no new frame before the watchdog acts (~60 s).
 const QUIET_WINDOWS_BEFORE_ACTING: u32 = 2;
 
@@ -1022,6 +1054,7 @@ fn run_worker(
     // ends the worker after the second bad window (~60s) so the coordinator
     // can reap it.
     let mut capture_watch = CaptureWatch::default();
+    let mut errors = ErrorTally::default();
     let mut consecutive_zero_pkts_windows: u32 = 0;
     const DEAD_CAPTURE_BAIL_AFTER_WINDOWS: u32 = 2;
 
@@ -1095,6 +1128,13 @@ fn run_worker(
                     buf_bytes as f64 / (1024.0 * 1024.0),
                 ),
             );
+
+            if let Some(summary) = errors.take_summary() {
+                crate::diag(
+                    &app,
+                    format!("[replay] worker {target:?} errors in that window — {summary}"),
+                );
+            }
 
             // Encoder-output watchdog: frames went in and nothing came out.
             if c_submitted > 0 && c_packets == 0 {
@@ -1225,7 +1265,11 @@ fn run_worker(
             let event = match unsafe { event_gen.GetEvent(nowait) } {
                 Ok(e) => e,
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                Err(_) => break, // unexpected, fall through and retry next tick
+                Err(e) => {
+                    // Unexpected: retried next tick.
+                    errors.note("encoder events", e);
+                    break;
+                }
             };
             let etype = unsafe { event.GetType() }.unwrap_or(0);
             if etype == METransformNeedInput.0 as u32 {
@@ -1250,7 +1294,7 @@ fn run_worker(
                         trim_buffer(&mut buffer, duration_pts, max_buffer_bytes);
                     }
                     Ok(None) => {}
-                    Err(_) => {}
+                    Err(e) => errors.note("encoder output", e),
                 }
             }
         }
@@ -1303,11 +1347,15 @@ fn run_worker(
                         }
                     }
 
-                    if let Ok(bgra) = extract_texture_from_frame(&frame) {
-                        if vp.convert(&bgra).is_ok() {
-                            nv12_ready = true;
-                            got_fresh_this_tick = true;
-                        }
+                    match extract_texture_from_frame(&frame) {
+                        Ok(bgra) => match vp.convert(&bgra) {
+                            Ok(_) => {
+                                nv12_ready = true;
+                                got_fresh_this_tick = true;
+                            }
+                            Err(e) => errors.note("colour conversion", e),
+                        },
+                        Err(e) => errors.note("frame texture", e),
                     }
 
                     // WGC frames hold a slot in the frame_pool (size 2). The
@@ -1339,15 +1387,17 @@ fn run_worker(
                             );
                         }
                     }
-                    if submit_nv12_texture(&encoder, vp.nv12_texture(), pts, frame_duration_pts)
-                        .is_ok()
+                    match submit_nv12_texture(&encoder, vp.nv12_texture(), pts, frame_duration_pts)
                     {
-                        c_submitted = c_submitted.saturating_add(1);
-                        if !got_fresh_this_tick {
-                            c_duplicated = c_duplicated.saturating_add(1);
+                        Ok(_) => {
+                            c_submitted = c_submitted.saturating_add(1);
+                            if !got_fresh_this_tick {
+                                c_duplicated = c_duplicated.saturating_add(1);
+                            }
+                            next_slot = slot + 1;
+                            have_pending_input = false;
                         }
-                        next_slot = slot + 1;
-                        have_pending_input = false;
+                        Err(e) => errors.note("encoder input", e),
                     }
                 }
             }
@@ -1506,6 +1556,23 @@ mod tests {
     fn watch(windows: u32, captured: impl Fn(u32) -> u32) -> Vec<CaptureVerdict> {
         let mut w = CaptureWatch::default();
         (0..windows).map(|n| w.rollup(captured(n), 1800)).collect()
+    }
+
+    #[test]
+    fn dropped_errors_are_counted_per_kind_with_the_first_message() {
+        let mut tally = ErrorTally::default();
+        assert_eq!(tally.take_summary(), None);
+        tally.note("encoder input", "0x80004005");
+        tally.note("colour conversion", "device removed");
+        for _ in 0..41 {
+            tally.note("encoder input", "a later, different message");
+        }
+        assert_eq!(
+            tally.take_summary().as_deref(),
+            Some("encoder input ×42 (first: 0x80004005) · colour conversion ×1 (first: device removed)")
+        );
+        // Each window starts clean.
+        assert_eq!(tally.take_summary(), None);
     }
 
     #[test]
