@@ -38,8 +38,14 @@ export function useAudioTracks(opts: {
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   // Single-track path: GainNode wired directly to the video element's source.
+  // `capturedElRef` is the element those two belong to: every file mounts a
+  // new <video>, and a capture is good for its own element only.
   const videoGainRef = useRef<GainNode | null>(null);
   const videoSrcRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const capturedElRef = useRef<HTMLVideoElement | null>(null);
+  /** The gain node `video`'s sound goes through, if it has been captured. */
+  const capturedGain = (video: HTMLVideoElement) =>
+    capturedElRef.current === video ? videoGainRef.current : null;
   // Multi-track path: one <audio> + GainNode per extracted track.
   const audiosRef = useRef<Map<number, HTMLAudioElement>>(new Map());
   const gainsRef = useRef<Map<number, GainNode>>(new Map());
@@ -76,18 +82,26 @@ export function useAudioTracks(opts: {
     // ── Single-track: wire the video element directly through a GainNode ──
     // No extraction, no separate element, no sync problem.
     if (tracks.length === 1) {
-      // createMediaElementSource can only be called once per element; reuse
-      // the existing source node if the video element hasn't changed.
-      let vSrc = videoSrcRef.current;
-      if (!vSrc) {
+      // createMediaElementSource can only be called once per element, so
+      // the node is kept for as long as this element is. A different element
+      // needs its own: reusing the last file's node left this file's video
+      // playing straight to the speakers, and the mixer moving a gain that
+      // nothing was connected to.
+      if (capturedElRef.current !== videoElement) {
+        try { videoSrcRef.current?.disconnect(); } catch {}
+        try { videoGainRef.current?.disconnect(); } catch {}
+        videoSrcRef.current = null;
+        videoGainRef.current = null;
+        capturedElRef.current = null;
         try {
-          vSrc = ctx.createMediaElementSource(videoElement);
-          videoSrcRef.current = vSrc;
+          videoSrcRef.current = ctx.createMediaElementSource(videoElement);
+          capturedElRef.current = videoElement;
         } catch {
           videoElement.muted = false;
           return;
         }
       }
+      const vSrc = videoSrcRef.current!;
       const gain = videoGainRef.current ?? ctx.createGain();
       videoGainRef.current = gain;
       const m = mixRef.current[tracks[0].index];
@@ -114,7 +128,7 @@ export function useAudioTracks(opts: {
     // simply stays on.
     const fallbackIdx = tracks[0].index;
     fallbackIdxRef.current = fallbackIdx;
-    setVideoAudio(videoElement, videoGainRef.current, trackEffectiveGain(mixRef.current, fallbackIdx));
+    setVideoAudio(videoElement, capturedGain(videoElement), trackEffectiveGain(mixRef.current, fallbackIdx));
     const extractT0 = performance.now();
     let handedOver = false;
     const handOver = () => {
@@ -251,7 +265,7 @@ export function useAudioTracks(opts: {
     });
     const fallbackIdx = fallbackIdxRef.current;
     if (fallbackIdx !== null && videoElement) {
-      setVideoAudio(videoElement, videoGainRef.current, trackEffectiveGain(mix, fallbackIdx));
+      setVideoAudio(videoElement, capturedGain(videoElement), trackEffectiveGain(mix, fallbackIdx));
     }
   }, [mix, videoElement]);
 }

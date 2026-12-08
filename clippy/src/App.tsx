@@ -110,6 +110,14 @@ export default function App() {
 
 function Editor() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  // The mounted <video>, as state: each file mounts its own, and hooks that
+  // wire themselves to the element (audio) must re-run when it changes.
+  // Reading videoRef.current during render only saw it a render late.
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+  const attachVideo = useCallback((el: HTMLVideoElement | null) => {
+    videoRef.current = el;
+    setVideoEl(el);
+  }, []);
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
   const [srcPath, setSrcPath] = useState<string | null>(null);
@@ -908,7 +916,7 @@ function Editor() {
   // is a no-op for single-track sources. The mix here is the PLAYBACK mix —
   // changes flow in as the playhead crosses region boundaries.
   useAudioTracks({
-    videoElement: videoRef.current,
+    videoElement: videoEl,
     srcPath,
     tracks: info?.audio_tracks ?? [],
     mix: playbackMix,
@@ -1987,7 +1995,7 @@ function Editor() {
         <div className="video-card">
         {proxySrc ? (
           <video
-            ref={videoRef}
+            ref={attachVideo}
             src={proxySrc}
             className="video"
             onPlay={() => setIsPlaying(true)}
@@ -2461,7 +2469,7 @@ function Editor() {
 
       {editingRegion && info && (
         <CropOverlay
-          videoElement={videoRef.current}
+          videoElement={videoEl}
           sourceWidth={info.width}
           sourceHeight={info.height}
           initialCrop={editingRegion.crop}
@@ -2476,7 +2484,7 @@ function Editor() {
           and the overlay isn't open (the overlay already shows the same bounds). */}
       {!editingRegion && activeCroppedRegion?.crop && info && (
         <CropIndicator
-          videoElement={videoRef.current}
+          videoElement={videoEl}
           sourceWidth={info.width}
           sourceHeight={info.height}
           crop={activeCroppedRegion.crop}
