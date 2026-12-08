@@ -1161,16 +1161,29 @@ pub async fn export_clip(
         return run_ffmpeg_with_progress(&app, args, duration, "export:progress").await;
     }
 
-    // Pure stream-copy: video and audio both copy. `-map 0` carries every
-    // source stream through (video + all audio tracks); preserves multi-track
-    // structure at zero CPU cost.
+    // Pure stream-copy: video and audio both copy.
     // Snap in-point to a prior keyframe so ffmpeg's input-seek matches the
     // packet boundary for video AND audio — otherwise input-seek snaps video
     // to the prior keyframe but audio starts at the exact request time,
     // producing A/V desync of up to one GOP (~0.5–1s with OBS keyframes).
     let snapped_in =
         crate::probe::snap_to_prior_keyframe(&app, &src_path, in_secs).unwrap_or(in_secs);
-    let args: Vec<String> = vec![
+    let args = stream_copy_args(&src_path, snapped_in, out_secs, &mux, &output_path);
+    run_ffmpeg_with_progress(&app, args, duration, "export:progress").await
+}
+
+/// Args for `export_clip`'s no-re-encode path. Audio follows the planned
+/// maps, same as every other path: this used to be `-map 0`, which carried
+/// every source track through — so soloing one track (the others muted)
+/// exported all of them, muted ones included.
+fn stream_copy_args(
+    src_path: &str,
+    in_secs: f64,
+    out_secs: f64,
+    mux: &AudioMux,
+    output_path: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1179,22 +1192,25 @@ pub async fn export_clip(
         "pipe:1".into(),
         "-nostats".into(),
         "-ss".into(),
-        format!("{:.6}", snapped_in),
+        format!("{:.6}", in_secs),
         "-to".into(),
         format!("{:.6}", out_secs),
         "-i".into(),
-        src_path,
+        src_path.into(),
+        "-map".into(),
+        "0:v:0?".into(),
+    ];
+    push_audio_maps(&mut args, mux);
+    args.extend([
         "-c".into(),
         "copy".into(),
         "-avoid_negative_ts".into(),
         "make_zero".into(),
-        "-map".into(),
-        "0".into(),
         "-map_chapters".into(),
         "-1".into(),
-        output_path,
-    ];
-    run_ffmpeg_with_progress(&app, args, duration, "export:progress").await
+        output_path.into(),
+    ]);
+    args
 }
 
 /// MP3 audio bitrate used for all audio-only exports. 192k is the conventional
@@ -1916,6 +1932,33 @@ mod tests {
                  mix={mix:?} total={total} post={post:?} preserve={preserve}"
             );
         }
+    }
+
+    // ----- stream-copy path -----
+
+    #[test]
+    fn stream_copy_exports_only_the_soloed_track() {
+        // Track 1 at unity, tracks 0 and 2 muted: no re-encode needed, and
+        // only track 1 may reach the output.
+        let mix = vec![gain(0, 0.0), gain(1, 1.0), gain(2, 0.0)];
+        let mux = build_audio_filter_complex(&mix, 3, "", false);
+        assert!(!mux.needs_encode);
+        let args = stream_copy_args("in.mp4", 1.0, 2.0, &mux, "out.mp4");
+        let maps: Vec<&str> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| *flag == "-map")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(maps, ["0:v:0?", "0:a:1?"]);
+    }
+
+    #[test]
+    fn stream_copy_preserve_keeps_every_track() {
+        let mux = build_audio_filter_complex(&[], 3, "", true);
+        let args = stream_copy_args("in.mp4", 1.0, 2.0, &mux, "out.mp4");
+        let joined = args.join(" ");
+        assert!(joined.contains("-map 0:v:0? -map 0:a? -c copy"), "{joined}");
     }
 
     // ----- push_audio_output_args coverage -----
