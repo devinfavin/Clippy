@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::diag::diag;
-use crate::encoder_cascade::{encoder_args, encoder_chain, WORKING_ENCODER};
+use crate::encoder_cascade::{encoder_args, Cascade};
 use crate::helpers::trunc;
 use crate::media_server::{allowlist_trust, ServerInfo};
 use crate::probe::VideoInfo;
@@ -319,22 +319,21 @@ async fn encode_fallback(
     let out_str = out_path.to_string_lossy().to_string();
     let temp_str = format!("{}.tmp.mp4", out_str);
 
-    let chain = encoder_chain(app).await;
+    let mut cascade = Cascade::start(app).await;
     let mut used: Option<&'static str> = None;
-    let mut last_err = String::from("no encoders available");
 
-    for enc in chain.iter() {
+    while let Some(enc) = cascade.next() {
         let _ = std::fs::remove_file(&temp_str);
         match run_proxy_pass(app, path, &temp_str, enc, duration_secs, start, event_name).await {
             Ok(()) => {
-                used = Some(*enc);
-                *WORKING_ENCODER.lock().unwrap() = Some(*enc);
+                used = Some(enc);
+                cascade.succeeded(app, enc);
                 break;
             }
             Err(e) => {
-                diag(app, format!("proxy: encoder {} failed — trying next", enc));
+                diag(app, format!("proxy: encoder {} failed", enc));
                 eprintln!("[clippy] encoder {} failed: {}", enc, e);
-                last_err = e;
+                cascade.failed(enc, e);
             }
         }
     }
@@ -343,7 +342,7 @@ async fn encode_fallback(
         Some(e) => e,
         None => {
             let _ = std::fs::remove_file(&temp_str);
-            return Err(last_err);
+            return Err(cascade.into_error());
         }
     };
 

@@ -4,8 +4,8 @@ use tauri::{AppHandle, Emitter};
 
 use crate::diag::diag;
 use crate::encoder_cascade::{
-    encoder_args_high_quality, encoder_args_sized, encoder_chain, target_video_bitrate_bps,
-    SIZED_AUDIO_BPS, WORKING_ENCODER,
+    encoder_args_high_quality, encoder_args_sized, target_video_bitrate_bps, Cascade,
+    SIZED_AUDIO_BPS,
 };
 use crate::helpers::{basename, escape_concat_path, trunc};
 
@@ -482,9 +482,8 @@ pub async fn export_clip_sized(
     let video_bps = target_video_bitrate_bps(target_size_mb, effective_dur, audio_bps);
     let video_kbps = video_bps / 1000;
 
-    let chain = encoder_chain(&app).await;
-    let mut last_err = String::from("no encoders available");
-    for enc in chain.iter() {
+    let mut cascade = Cascade::start(&app).await;
+    while let Some(enc) = cascade.next() {
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-hide_banner".into(),
@@ -522,17 +521,17 @@ pub async fn export_clip_sized(
         ]);
         match run_ffmpeg_with_progress(&app, args, effective_dur, "export:progress").await {
             Ok(()) => {
-                *WORKING_ENCODER.lock().unwrap() = Some(*enc);
+                cascade.succeeded(&app, enc);
                 return Ok(());
             }
             Err(e) => {
                 eprintln!("[clippy] sized export {} failed: {}", enc, e);
                 let _ = std::fs::remove_file(&output_path);
-                last_err = e;
+                cascade.failed(enc, e);
             }
         }
     }
-    Err(last_err)
+    Err(cascade.into_error())
 }
 
 /// Re-encode a stitched concat of N regions from src_path to fit within
@@ -624,9 +623,8 @@ pub async fn export_concat_sized(
     std::fs::write(&list_file, &content).map_err(|e| e.to_string())?;
     let list_str = list_file.to_string_lossy().to_string();
 
-    let chain = encoder_chain(&app).await;
-    let mut last_err = String::from("no encoders available");
-    for enc in chain.iter() {
+    let mut cascade = Cascade::start(&app).await;
+    while let Some(enc) = cascade.next() {
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-hide_banner".into(),
@@ -665,19 +663,19 @@ pub async fn export_concat_sized(
         ]);
         match run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await {
             Ok(()) => {
-                *WORKING_ENCODER.lock().unwrap() = Some(*enc);
+                cascade.succeeded(&app, enc);
                 let _ = std::fs::remove_file(&list_file);
                 return Ok(());
             }
             Err(e) => {
                 eprintln!("[clippy] sized concat export {} failed: {}", enc, e);
                 let _ = std::fs::remove_file(&output_path);
-                last_err = e;
+                cascade.failed(enc, e);
             }
         }
     }
     let _ = std::fs::remove_file(&list_file);
-    Err(last_err)
+    Err(cascade.into_error())
 }
 
 /// What every segment of a stitched export must do because some segment has
@@ -773,9 +771,8 @@ async fn cut_segment(
                 format!("export: full re-encode — vf=[{}]", trunc(&vf, 80)),
             );
         }
-        let chain = encoder_chain(app).await;
-        let mut last_err = String::from("no encoders available");
-        for enc in chain.iter() {
+        let mut cascade = Cascade::start(app).await;
+        while let Some(enc) = cascade.next() {
             let mut args: Vec<String> = vec![
                 "-y".into(),
                 "-hide_banner".into(),
@@ -813,17 +810,17 @@ async fn cut_segment(
                             t0.elapsed().as_secs_f64()
                         ),
                     );
-                    *WORKING_ENCODER.lock().unwrap() = Some(*enc);
+                    cascade.succeeded(app, enc);
                     return Ok(());
                 }
                 Err(e) => {
                     eprintln!("[clippy] crop/speed cut {} failed: {}", enc, e);
                     let _ = std::fs::remove_file(out_path);
-                    last_err = e;
+                    cascade.failed(enc, e);
                 }
             }
         }
-        return Err(last_err);
+        return Err(cascade.into_error());
     }
 
     if needs_audio_reencode {
@@ -1161,9 +1158,8 @@ pub async fn export_clip(
     if forces_video_reencode(crop, speed) {
         let vf = build_video_filter(crop, speed);
         let effective_dur = duration / speed.unwrap_or(1.0).max(0.0001);
-        let chain = encoder_chain(&app).await;
-        let mut last_err = String::from("no encoders available");
-        for enc in chain.iter() {
+        let mut cascade = Cascade::start(&app).await;
+        while let Some(enc) = cascade.next() {
             let mut args: Vec<String> = vec![
                 "-y".into(),
                 "-hide_banner".into(),
@@ -1201,17 +1197,17 @@ pub async fn export_clip(
             ]);
             match run_ffmpeg_with_progress(&app, args, effective_dur, "export:progress").await {
                 Ok(()) => {
-                    *WORKING_ENCODER.lock().unwrap() = Some(*enc);
+                    cascade.succeeded(&app, enc);
                     return Ok(());
                 }
                 Err(e) => {
                     eprintln!("[clippy] crop/speed export {} failed: {}", enc, e);
                     let _ = std::fs::remove_file(&output_path);
-                    last_err = e;
+                    cascade.failed(enc, e);
                 }
             }
         }
-        return Err(last_err);
+        return Err(cascade.into_error());
     }
 
     if needs_audio_reencode {
