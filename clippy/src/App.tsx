@@ -274,21 +274,17 @@ function Editor() {
   // Whether playback was active when a scrub drag started, so we can resume on release.
   const wasPlayingRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    const onSeeked = () => {
-      if (pendingSeekRef.current != null) {
-        const target = pendingSeekRef.current;
-        pendingSeekRef.current = null;
-        try { v.currentTime = target; } catch {}
-      }
-    };
-    v.addEventListener("seeked", onSeeked);
-    return () => {
-      v.removeEventListener("seeked", onSeeked);
-    };
-  }, [proxyPath]);
+  // A seek finished: start the one that was queued behind it, if any. This
+  // is the <video>'s own onSeeked — an effect keyed on the file used to add
+  // the listener, but it ran before the element for that file was mounted,
+  // so nothing ever drained the queue: a fast scrub left the frame behind
+  // the pointer and the playhead frozen until the next click.
+  const onVideoSeeked = useCallback((e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const target = pendingSeekRef.current;
+    if (target == null) return;
+    pendingSeekRef.current = null;
+    try { e.currentTarget.currentTime = target; } catch {}
+  }, []);
 
   // ---- file open + proxy pipeline ----
   const loadFile = useCallback(async (selected: string) => {
@@ -2017,6 +2013,7 @@ function Editor() {
               logDiag(`[open] first frame ${Math.round(performance.now() - open.t0)}ms · ${open.name}`);
             }}
             onEnded={() => setIsPlaying(false)}
+            onSeeked={onVideoSeeked}
             onClick={playPause}
           />
         ) : (
