@@ -9,7 +9,8 @@ import { fmtTime, fmtMb, fmtEta } from "./formatters";
  */
 export type StatusContent =
   | { kind: "error"; message: string; onDismiss?: () => void }
-  | { kind: "phase"; label: string; progress?: number; etaSecs?: number | null }
+  /** Work in progress. `onCancel` adds a Cancel button (exports). */
+  | { kind: "phase"; label: string; progress?: number; etaSecs?: number | null; onCancel?: () => void }
   | { kind: "export-done"; paths: string[]; copied: boolean; onDismiss: () => void }
   | { kind: "replay-saved"; path: string; onOpen: () => void; onDismiss: () => void }
   | { kind: "frame-copied"; onDismiss: () => void }
@@ -113,7 +114,8 @@ function StatusContentView({ content }: { content: StatusContent }) {
       return (
         <Row tone="info" icon={SVG.spinner} text={content.label}
              progress={content.progress}
-             aux={content.etaSecs != null ? `ETA ${fmtEta(content.etaSecs)}` : undefined} />
+             aux={content.etaSecs != null ? `ETA ${fmtEta(content.etaSecs)}` : undefined}
+             actions={content.onCancel && [{ label: "Cancel", onClick: content.onCancel, title: "Stop the export" }]} />
       );
     case "looping":
       return (

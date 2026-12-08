@@ -2,10 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
-use tauri_plugin_shell::process::CommandEvent;
-use tauri_plugin_shell::ShellExt;
 
 use crate::diag::diag;
+use crate::ffmpeg::{is_cancelled, JobKind, CANCELLED};
 use crate::helpers::basename;
 use crate::media_server::ServerInfo;
 use crate::proxy::{proxy_cache_key, proxy_dir};
@@ -49,42 +48,25 @@ async fn ffmpeg_copy_one(
     track_index: u32,
     temp_path: &str,
 ) -> Result<(), String> {
-    let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
-    let (mut rx, _child) = sidecar
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            src_path,
-            "-map",
-            &format!("0:a:{}?", track_index),
-            "-vn",
-            "-c:a",
-            "copy",
-            "-bsf:a",
-            "aac_adtstoasc",
-            "-map_chapters",
-            "-1",
-            temp_path,
-        ])
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut stderr_buf = String::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            CommandEvent::Stderr(b) => stderr_buf.push_str(&String::from_utf8_lossy(&b)),
-            CommandEvent::Terminated(payload) => {
-                if payload.code == Some(0) {
-                    return Ok(());
-                }
-                return Err(stderr_buf);
-            }
-            _ => {}
-        }
-    }
-    Err(stderr_buf)
+    let args = [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        src_path,
+        "-map",
+        &format!("0:a:{}?", track_index),
+        "-vn",
+        "-c:a",
+        "copy",
+        "-bsf:a",
+        "aac_adtstoasc",
+        "-map_chapters",
+        "-1",
+        temp_path,
+    ];
+    run_for_source(app, src_path, &args).await
 }
 
 async fn ffmpeg_reencode_one(
@@ -93,42 +75,38 @@ async fn ffmpeg_reencode_one(
     track_index: u32,
     temp_path: &str,
 ) -> Result<(), String> {
-    let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
-    let (mut rx, _child) = sidecar
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            src_path,
-            "-map",
-            &format!("0:a:{}?", track_index),
-            "-vn",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-map_chapters",
-            "-1",
-            temp_path,
-        ])
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut stderr_buf = String::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            CommandEvent::Stderr(b) => stderr_buf.push_str(&String::from_utf8_lossy(&b)),
-            CommandEvent::Terminated(payload) => {
-                if payload.code == Some(0) {
-                    return Ok(());
-                }
-                return Err(stderr_buf);
-            }
-            _ => {}
-        }
-    }
-    Err(stderr_buf)
+    let args = [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        src_path,
+        "-map",
+        &format!("0:a:{}?", track_index),
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-map_chapters",
+        "-1",
+        temp_path,
+    ];
+    run_for_source(app, src_path, &args).await
+}
+
+/// Run ffmpeg as background work for `src_path`: stopped if another file is
+/// opened meanwhile (the error is then [`CANCELLED`]).
+async fn run_for_source(app: &AppHandle, src_path: &str, args: &[&str]) -> Result<(), String> {
+    crate::ffmpeg::run_collect(
+        app,
+        "ffmpeg",
+        JobKind::Source(src_path.to_string()),
+        args.iter().map(|a| a.to_string()).collect(),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Extract one track to `cache_path`. No-op if it already exists. Emits a diag
@@ -159,11 +137,17 @@ async fn extract_one_to_cache(
         .await
         .err();
     let copy_ms = t0.elapsed().as_millis();
-    if let Some(_err) = &copy_err {
-        // Fallback: re-encode. Source codec might not fit in M4A (e.g. opus).
+    if let Some(err) = &copy_err {
         let _ = std::fs::remove_file(&temp_str);
+        if is_cancelled(err) {
+            return Err(CANCELLED.into());
+        }
+        // Fallback: re-encode. Source codec might not fit in M4A (e.g. opus).
         if let Err(e) = ffmpeg_reencode_one(app, src_path, track_index, &temp_str).await {
             let _ = std::fs::remove_file(&temp_str);
+            if is_cancelled(&e) {
+                return Err(e);
+            }
             diag(
                 app,
                 format!(
@@ -265,7 +249,6 @@ pub async fn extract_tracks_batch(
         // the source exactly once and demuxes packets to every matching
         // output — the whole point of this command vs. N parallel
         // extract_track calls thrashing the same disk.
-        let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-hide_banner".into(),
@@ -288,22 +271,29 @@ pub async fn extract_tracks_batch(
                 temp.clone(),
             ]);
         }
-        let (mut rx, _child) = sidecar.args(args).spawn().map_err(|e| e.to_string())?;
-        let mut stderr_buf = String::new();
-        let mut ok = false;
-        while let Some(event) = rx.recv().await {
-            match event {
-                CommandEvent::Stderr(b) => stderr_buf.push_str(&String::from_utf8_lossy(&b)),
-                CommandEvent::Terminated(payload) => {
-                    if payload.code == Some(0) {
-                        ok = true;
-                    }
-                    break;
+        let batch =
+            crate::ffmpeg::run_collect(&app, "ffmpeg", JobKind::Source(src_path.clone()), args)
+                .await;
+        if let Err(e) = &batch {
+            if is_cancelled(e) {
+                // Another file was opened. Don't fall back to per-track
+                // extraction for a file nobody is looking at.
+                for (_, _, temp) in &misses {
+                    let _ = std::fs::remove_file(temp);
                 }
-                _ => {}
+                diag(
+                    &app,
+                    format!(
+                        "[extract_tracks_batch] stopped · {} ({}ms)",
+                        basename(&src_path),
+                        t0.elapsed().as_millis()
+                    ),
+                );
+                return Err(CANCELLED.into());
             }
         }
-        if ok {
+        let stderr_buf = batch.as_ref().err().cloned().unwrap_or_default();
+        if batch.is_ok() {
             // Promote every temp file to its cache path. If any individual
             // rename fails we still count the rest as good — the failed one
             // will be retried on the next open.

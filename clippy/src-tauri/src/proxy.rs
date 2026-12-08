@@ -118,6 +118,7 @@ async fn run_proxy_pass(
     let ev = event_name.to_string();
     crate::ffmpeg::run_ffmpeg(
         app,
+        crate::ffmpeg::JobKind::Source(src_path.to_string()),
         "proxy",
         args,
         duration_secs,
@@ -171,6 +172,7 @@ async fn run_remux_pass(
     let app_emit = app.clone();
     crate::ffmpeg::run_ffmpeg(
         app,
+        crate::ffmpeg::JobKind::Source(src_path.to_string()),
         "remux",
         args,
         duration_secs,
@@ -260,6 +262,10 @@ pub async fn generate_proxy(
             let result = run_remux_pass(&app, &path, &temp_str, duration_secs, start).await;
             if let Err(e) = result {
                 let _ = std::fs::remove_file(&temp_str);
+                if crate::ffmpeg::is_cancelled(&e) {
+                    // Another file was opened: no fallback, nobody's waiting.
+                    return Err(e);
+                }
                 diag(
                     &app,
                     format!(

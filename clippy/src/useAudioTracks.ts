@@ -173,6 +173,8 @@ export function useAudioTracks(opts: {
         }
       })
       .catch((err) => {
+        // Another file was opened: the backend stopped this extraction.
+        if (cancelled) return;
         logErr("extract_tracks_batch", err);
       });
 

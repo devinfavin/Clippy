@@ -242,34 +242,34 @@ pub async fn probe_keyframes(app: AppHandle, path: String) -> Result<Vec<f32>, S
 
     // ffprobe: walk video packets, keep only those with the keyframe flag
     // (`pict_type=I`). Stream as CSV for compactness.
-    let output = app
-        .shell()
-        .sidecar("ffprobe")
-        .map_err(|e| e.to_string())?
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-skip_frame",
-            "nokey",
-            "-show_entries",
-            "frame=pts_time",
-            "-of",
-            "csv=print_section=0",
-            &path,
-        ])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "ffprobe (keyframes) failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Reads the whole file: stopped if another file is opened meanwhile.
+    let args = [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-skip_frame",
+        "nokey",
+        "-show_entries",
+        "frame=pts_time",
+        "-of",
+        "csv=print_section=0",
+        &path,
+    ];
+    let stdout = crate::ffmpeg::run_collect(
+        &app,
+        "ffprobe",
+        crate::ffmpeg::JobKind::Source(path.clone()),
+        args.iter().map(|a| a.to_string()).collect(),
+    )
+    .await
+    .map_err(|e| {
+        if crate::ffmpeg::is_cancelled(&e) {
+            e
+        } else {
+            format!("ffprobe (keyframes) failed: {e}")
+        }
+    })?;
     let mut keyframes: Vec<f32> = Vec::new();
     for line in stdout.lines() {
         let s = line.trim();
@@ -386,7 +386,7 @@ pub async fn extract_waveform(
     // chunks pushed one at a time through a capacity-1 channel — close to a
     // million handoffs for a 2h track.
     let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
-    let (mut rx, _child) = sidecar
+    let (mut rx, child) = sidecar
         .set_raw_out(true)
         .args([
             "-y",
@@ -408,6 +408,8 @@ pub async fn extract_waveform(
         ])
         .spawn()
         .map_err(|e| e.to_string())?;
+    // A full decode of the track: stopped if another file is opened.
+    let job = crate::ffmpeg::track(crate::ffmpeg::JobKind::Source(path.clone()), child);
 
     // Stream-compute peaks per bin without buffering all PCM. A 60-min source
     // at 8 kHz mono s16 would otherwise hold ~57 MB in RAM.
@@ -461,6 +463,9 @@ pub async fn extract_waveform(
                 stderr_buf.push_str(&String::from_utf8_lossy(&bytes));
             }
             CommandEvent::Terminated(payload) => {
+                if job.killed() {
+                    return Err(crate::ffmpeg::CANCELLED.into());
+                }
                 if payload.code != Some(0) {
                     return Err(format!(
                         "waveform extract failed (code {:?}): {}",
@@ -471,6 +476,10 @@ pub async fn extract_waveform(
             }
             _ => {}
         }
+    }
+    if job.killed() {
+        // Half a waveform must not be cached as the whole one.
+        return Err(crate::ffmpeg::CANCELLED.into());
     }
     // Flush the final in-progress bin.
     if current_max > bins[current_bin] {

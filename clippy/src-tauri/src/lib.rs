@@ -440,6 +440,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             probe::probe_video,
             proxy::generate_proxy,
+            ffmpeg::export_cancel,
+            ffmpeg::set_active_source,
             export::export_clip,
             export::export_clip_sized,
             export::export_concat,

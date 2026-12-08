@@ -112,6 +112,10 @@ async fn detect_built_in(app: &AppHandle) -> Vec<&'static str> {
 /// problem. Trying the rest of the chain only makes the user wait for the
 /// same error again (a full disk fails every encoder, slowly).
 fn job_is_at_fault(err: &str) -> bool {
+    // Stopped on purpose: the last thing wanted is the next encoder.
+    if crate::ffmpeg::is_cancelled(err) {
+        return true;
+    }
     [
         "No such file or directory",
         "No space left on device",
@@ -424,6 +428,7 @@ mod tests {
     #[test]
     fn a_failure_no_encoder_can_fix_ends_the_cascade() {
         for err in [
+            crate::ffmpeg::CANCELLED,
             "out.mp4: No space left on device",
             "in.mp4: No such file or directory",
             "out.mp4: Permission denied",

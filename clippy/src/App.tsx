@@ -313,6 +313,9 @@ function Editor() {
       setProjectLoadedFor(null);
       setProxyPath(null);
       setInfo(null);
+      // The previous file's background jobs (track extraction, waveforms,
+      // keyframe probe) each read that whole file: stop them.
+      invoke("set_active_source", { path: selected }).catch(() => {});
       // Mark this clip as "kept" so the storage auto-cleanup spares it from
       // the unkept-replays sweep. Fire-and-forget — the index write is
       // tolerant to failures and we don't want to block the load path.
@@ -1140,6 +1143,15 @@ function Editor() {
     setLastExport({ paths, copied });
   }, []);
 
+  // Cancel on the export progress strip. The backend stops ffmpeg and the
+  // export command rejects; the flag tells runExport that rejection was
+  // asked for, and stops a multi-clip export between clips.
+  const exportCancelRef = useRef(false);
+  const cancelExport = useCallback(() => {
+    exportCancelRef.current = true;
+    invoke("export_cancel").catch((e) => logErr("export_cancel", e));
+  }, []);
+
   // Quick export (`quick`) skips both dialogs: the modal's remembered
   // settings, and numbered names in the Exports folder for a save dialog.
   const runExport = useCallback(async (quick: boolean) => {
@@ -1239,6 +1251,7 @@ function Editor() {
           });
       if (!dest) return;
 
+      exportCancelRef.current = false;
       setPhase({ kind: "exporting", progress: 0, current: 1, total: 1 });
       try {
         const regionPayload = clips.map(toRegionExport);
@@ -1281,7 +1294,8 @@ function Editor() {
         await finishExport([dest]);
       } catch (e) {
         setPhase({ kind: "ready" });
-        setNotice(`Export failed: ${e}`);
+        // Cancelled: nothing was written, and that's not a failure.
+        if (!exportCancelRef.current) setNotice(`Export failed: ${e}`);
       }
       return;
     }
@@ -1314,8 +1328,12 @@ function Editor() {
       }
     }
 
+    exportCancelRef.current = false;
+    // Clips finished so far: a cancel keeps them.
+    const done: string[] = [];
     try {
       for (let i = 0; i < clips.length; i++) {
+        if (exportCancelRef.current) break;
         setPhase({ kind: "exporting", progress: 0, current: i + 1, total: clips.length });
         const c = clips[i];
         if (isGif) {
@@ -1365,12 +1383,23 @@ function Editor() {
             totalAudioTracks,
           });
         }
+        done.push(outputPaths[i]);
       }
-      await finishExport(outputPaths);
+      if (!exportCancelRef.current) {
+        await finishExport(outputPaths);
+        return;
+      }
     } catch (e) {
-      setPhase({ kind: "ready" });
-      setNotice(`Export failed: ${e}`);
+      if (!exportCancelRef.current) {
+        setPhase({ kind: "ready" });
+        setNotice(`Export failed: ${e}`);
+        return;
+      }
     }
+    // Cancelled. The clips already written stay, and are shown — but not
+    // put on the clipboard: the user stopped this export.
+    setPhase({ kind: "ready" });
+    if (done.length > 0) setLastExport({ paths: done, copied: false });
   }, [srcPath, phase.kind, collectClips, exportMode, exportSize, exportFormat, exportPreserveTracks, exportGifResolution, info, trackMix, finishExport]);
 
   // Alias for the keybind dispatcher.
@@ -1742,7 +1771,7 @@ function Editor() {
         phase.total > 1
           ? `Exporting clip ${phase.current}/${phase.total}`
           : `Exporting`;
-      return { kind: "phase", label, progress: phase.progress };
+      return { kind: "phase", label, progress: phase.progress, onCancel: cancelExport };
     }
     if (draftIn != null || draftOut != null) {
       return { kind: "draft", inSecs: draftIn, outSecs: draftOut };
@@ -1813,6 +1842,7 @@ function Editor() {
     loopingRegionIndex,
     clearFrameMode,
     toggleLoopRegion,
+    cancelExport,
   ]);
 
   return (

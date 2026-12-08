@@ -394,10 +394,116 @@ struct ExportProgress {
     elapsed_secs: f64,
 }
 
-/// Thin wrapper over [`crate::ffmpeg::run_ffmpeg`] that emits `ExportProgress`
-/// on `event_name`. Kept so the many export call sites don't each repeat the
-/// emit closure; the spawn/progress/stderr loop (and the full-stderr failure
-/// log, finding F2) live in the shared runner.
+/// What every export command does first: this export is not the one the
+/// last Cancel was for, and it must not write over the clip it reads.
+fn begin_export(src_path: &str, output_path: &str) -> Result<(), String> {
+    crate::ffmpeg::begin_export();
+    if same_file(Path::new(src_path), Path::new(output_path)) {
+        return Err(
+            "That's the clip being exported. Pick a different name or folder for the export."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether two paths name one file. The destination usually doesn't exist
+/// yet, so when it can't be resolved the comparison falls back to resolved
+/// folder + file name (Windows: case-insensitive).
+fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a == b;
+    }
+    let split = |p: &Path| {
+        let dir = p.parent().and_then(|d| std::fs::canonicalize(d).ok())?;
+        let name = p.file_name()?.to_string_lossy().to_lowercase();
+        Some((dir, name))
+    };
+    match (split(a), split(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// An export's output while ffmpeg is writing it: `clip.partial.mp4` beside
+/// the destination, renamed onto it only when the run succeeds. A failed or
+/// cancelled export leaves nothing behind, and a file already at the
+/// destination survives until there is something to replace it with.
+struct PartialOutput {
+    dest: PathBuf,
+    partial: PathBuf,
+    committed: bool,
+}
+
+impl PartialOutput {
+    fn new(dest: &str) -> PartialOutput {
+        let dest = PathBuf::from(dest);
+        // The extension stays last: it's how ffmpeg picks the container.
+        let name = match (dest.file_stem(), dest.extension()) {
+            (Some(stem), Some(ext)) => format!(
+                "{}.partial.{}",
+                stem.to_string_lossy(),
+                ext.to_string_lossy()
+            ),
+            _ => format!(
+                "{}.partial",
+                dest.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        };
+        PartialOutput {
+            partial: dest.with_file_name(name),
+            dest,
+            committed: false,
+        }
+    }
+
+    fn path(&self) -> String {
+        self.partial.to_string_lossy().into_owned()
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        std::fs::rename(&self.partial, &self.dest)
+            .map_err(|e| format!("Couldn't write {}: {e}", self.dest.display()))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartialOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.partial);
+        }
+    }
+}
+
+/// A multi-step export's intermediate files (cut segments, concat lists):
+/// removed when the export ends, however it ends.
+#[derive(Default)]
+struct TempFiles(Vec<PathBuf>);
+
+impl TempFiles {
+    /// Register `path` before the step that writes it runs, so a step that
+    /// dies halfway is cleaned up too.
+    fn add(&mut self, path: PathBuf) -> String {
+        let s = path.to_string_lossy().into_owned();
+        self.0.push(path);
+        s
+    }
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Run the ffmpeg step that writes an export's output — the last of
+/// `args` — reporting `ExportProgress` on `event_name`. The output is
+/// written as a [`PartialOutput`]. The spawn/progress/stderr loop (and the
+/// full-stderr failure log, finding F2) live in the shared runner.
 async fn run_ffmpeg_with_progress(
     app: &AppHandle,
     args: Vec<String>,
@@ -406,7 +512,7 @@ async fn run_ffmpeg_with_progress(
 ) -> Result<(), String> {
     let app_emit = app.clone();
     let event_name = event_name.to_string();
-    crate::ffmpeg::run_ffmpeg(
+    run_to_output(
         app,
         "export",
         args,
@@ -422,6 +528,39 @@ async fn run_ffmpeg_with_progress(
         },
     )
     .await
+}
+
+async fn run_to_output(
+    app: &AppHandle,
+    label: &str,
+    mut args: Vec<String>,
+    duration_secs: f64,
+    on_progress: impl FnMut(f64, f64) + Send,
+) -> Result<(), String> {
+    let Some(dest) = args.pop() else {
+        return Err("no output path".into());
+    };
+    let out = PartialOutput::new(&dest);
+    args.push(out.path());
+    crate::ffmpeg::run_ffmpeg(
+        app,
+        crate::ffmpeg::JobKind::Export,
+        label,
+        args,
+        duration_secs,
+        on_progress,
+    )
+    .await?;
+    out.commit()
+}
+
+/// A region's cut failed: say which, unless the export was cancelled.
+fn cut_error(region_number: usize, e: String) -> String {
+    if crate::ffmpeg::is_cancelled(&e) {
+        e
+    } else {
+        format!("region {region_number} cut failed: {e}")
+    }
 }
 
 /// Re-encode a single region from src_path to fit within target_size_mb.
@@ -440,6 +579,7 @@ pub async fn export_clip_sized(
     track_mix: Option<Vec<TrackGain>>,
     total_audio_tracks: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     let duration = (out_secs - in_secs).max(0.0);
     diag(
         &app,
@@ -526,7 +666,6 @@ pub async fn export_clip_sized(
             }
             Err(e) => {
                 eprintln!("[clippy] sized export {} failed: {}", enc, e);
-                let _ = std::fs::remove_file(&output_path);
                 cascade.failed(enc, e);
             }
         }
@@ -547,6 +686,7 @@ pub async fn export_concat_sized(
     track_mix: Option<Vec<TrackGain>>,
     total_audio_tracks: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     diag(
         &app,
         format!(
@@ -612,7 +752,8 @@ pub async fn export_concat_sized(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let list_file = temp_dir.join(format!("concat-sized-{}.txt", stamp));
+    let mut temps = TempFiles::default();
+    let list_str = temps.add(temp_dir.join(format!("concat-sized-{}.txt", stamp)));
     let escaped = escape_concat_path(&src_path)?;
     let mut content = String::new();
     for r in &regions {
@@ -620,8 +761,7 @@ pub async fn export_concat_sized(
         content.push_str(&format!("inpoint {:.6}\n", r.in_secs));
         content.push_str(&format!("outpoint {:.6}\n", r.out_secs));
     }
-    std::fs::write(&list_file, &content).map_err(|e| e.to_string())?;
-    let list_str = list_file.to_string_lossy().to_string();
+    std::fs::write(&list_str, &content).map_err(|e| e.to_string())?;
 
     let mut cascade = Cascade::start(&app).await;
     while let Some(enc) = cascade.next() {
@@ -664,17 +804,14 @@ pub async fn export_concat_sized(
         match run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await {
             Ok(()) => {
                 cascade.succeeded(&app, enc);
-                let _ = std::fs::remove_file(&list_file);
                 return Ok(());
             }
             Err(e) => {
                 eprintln!("[clippy] sized concat export {} failed: {}", enc, e);
-                let _ = std::fs::remove_file(&output_path);
                 cascade.failed(enc, e);
             }
         }
     }
-    let _ = std::fs::remove_file(&list_file);
     Err(cascade.into_error())
 }
 
@@ -800,7 +937,16 @@ async fn cut_segment(
             push_audio_output_args(&mut args, &mux, 192);
             args.extend(["-map_chapters".into(), "-1".into(), out_path.into()]);
             let t0 = std::time::Instant::now();
-            match crate::ffmpeg::run_ffmpeg(app, "cut", args, 0.0, |_, _| {}).await {
+            match crate::ffmpeg::run_ffmpeg(
+                app,
+                crate::ffmpeg::JobKind::Export,
+                "cut",
+                args,
+                0.0,
+                |_, _| {},
+            )
+            .await
+            {
                 Ok(()) => {
                     diag(
                         app,
@@ -865,7 +1011,15 @@ async fn cut_segment(
             out_path.into(),
         ]);
         let t0 = std::time::Instant::now();
-        crate::ffmpeg::run_ffmpeg(app, "cut", args, 0.0, |_, _| {}).await?;
+        crate::ffmpeg::run_ffmpeg(
+            app,
+            crate::ffmpeg::JobKind::Export,
+            "cut",
+            args,
+            0.0,
+            |_, _| {},
+        )
+        .await?;
         diag(
             app,
             format!(
@@ -907,7 +1061,15 @@ async fn cut_segment(
         "-1".into(),
         out_path.into(),
     ]);
-    crate::ffmpeg::run_ffmpeg(app, "cut", args, 0.0, |_, _| {}).await
+    crate::ffmpeg::run_ffmpeg(
+        app,
+        crate::ffmpeg::JobKind::Export,
+        "cut",
+        args,
+        0.0,
+        |_, _| {},
+    )
+    .await
 }
 
 /// Concatenate N regions from the same source into a single output file.
@@ -928,6 +1090,7 @@ pub async fn export_concat(
     track_mix: Option<Vec<TrackGain>>,
     total_audio_tracks: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     diag(
         &app,
         format!(
@@ -985,24 +1148,16 @@ pub async fn export_concat(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    let cleanup = |segs: &[PathBuf], list: Option<&PathBuf>| {
-        for s in segs {
-            let _ = std::fs::remove_file(s);
-        }
-        if let Some(l) = list {
-            let _ = std::fs::remove_file(l);
-        }
-    };
+    let mut temps = TempFiles::default();
 
     // Stage 1: cut each region into its own clean MP4 intermediate. Per-region
     // crop + speed are applied here; segments may have different dimensions if
     // crops differ — the frontend gates that case for stitched mode.
     let start = std::time::Instant::now();
-    let mut temp_segments: Vec<PathBuf> = Vec::with_capacity(regions.len());
+    let mut temp_segments: Vec<String> = Vec::with_capacity(regions.len());
     let mut produced_secs: f64 = 0.0;
     for (idx, region) in regions.iter().enumerate() {
-        let seg_path = temp_dir.join(format!("seg-{}-{}.mp4", stamp, idx));
-        let seg_str = seg_path.to_string_lossy().to_string();
+        let seg_str = temps.add(temp_dir.join(format!("seg-{}-{}.mp4", stamp, idx)));
         if let Err(e) = cut_segment(
             &app,
             &src_path,
@@ -1015,10 +1170,9 @@ pub async fn export_concat(
         )
         .await
         {
-            cleanup(&temp_segments, None);
-            return Err(format!("region {} cut failed: {}", idx + 1, e));
+            return Err(cut_error(idx + 1, e));
         }
-        temp_segments.push(seg_path);
+        temp_segments.push(seg_str);
         produced_secs += region.effective_duration();
         let progress = (produced_secs / total_duration * stage1_share).clamp(0.0, stage1_share);
         let _ = app.emit(
@@ -1033,17 +1187,13 @@ pub async fn export_concat(
     // Stage 2: concat the intermediates with stream copy. `uniform` made
     // them all copies of the source or all encoded alike, so the demuxer
     // just glues them.
-    let list_file = temp_dir.join(format!("concat-{}.txt", stamp));
+    let list_str = temps.add(temp_dir.join(format!("concat-{}.txt", stamp)));
     let mut content = String::new();
     for seg in &temp_segments {
-        let escaped = escape_concat_path(&seg.to_string_lossy())?;
+        let escaped = escape_concat_path(seg)?;
         content.push_str(&format!("file '{}'\n", escaped));
     }
-    if let Err(e) = std::fs::write(&list_file, &content) {
-        cleanup(&temp_segments, None);
-        return Err(e.to_string());
-    }
-    let list_str = list_file.to_string_lossy().to_string();
+    std::fs::write(&list_str, &content).map_err(|e| e.to_string())?;
 
     // Stage 2 always stream-copies. The intermediates produced by stage 1
     // already carry the right audio shape (single downmixed stream for the
@@ -1081,7 +1231,7 @@ pub async fn export_concat(
         output_path.clone(),
     ]);
     let app_emit = app.clone();
-    let res = crate::ffmpeg::run_ffmpeg(
+    run_to_output(
         &app,
         "concat",
         concat_args,
@@ -1097,9 +1247,7 @@ pub async fn export_concat(
             );
         },
     )
-    .await;
-    cleanup(&temp_segments, Some(&list_file));
-    res?;
+    .await?;
     diag(
         &app,
         format!(
@@ -1123,6 +1271,7 @@ pub async fn export_clip(
     track_mix: Option<Vec<TrackGain>>,
     total_audio_tracks: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     let duration = (out_secs - in_secs).max(0.0);
     diag(
         &app,
@@ -1202,7 +1351,6 @@ pub async fn export_clip(
                 }
                 Err(e) => {
                     eprintln!("[clippy] crop/speed export {} failed: {}", enc, e);
-                    let _ = std::fs::remove_file(&output_path);
                     cascade.failed(enc, e);
                 }
             }
@@ -1328,6 +1476,7 @@ pub async fn export_clip_audio(
     track_mix: Option<Vec<TrackGain>>,
     total_audio_tracks: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     let _ = preserve_multi_track;
     let duration = (out_secs - in_secs).max(0.0);
     diag(
@@ -1410,6 +1559,7 @@ pub async fn export_concat_audio(
     track_mix: Option<Vec<TrackGain>>,
     total_audio_tracks: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     let _ = preserve_multi_track;
     diag(
         &app,
@@ -1466,7 +1616,8 @@ pub async fn export_concat_audio(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let list_file = temp_dir.join(format!("concat-mp3-{}.txt", stamp));
+    let mut temps = TempFiles::default();
+    let list_str = temps.add(temp_dir.join(format!("concat-mp3-{}.txt", stamp)));
     let escaped = escape_concat_path(&src_path)?;
     let mut content = String::new();
     for r in &regions {
@@ -1474,8 +1625,7 @@ pub async fn export_concat_audio(
         content.push_str(&format!("inpoint {:.6}\n", r.in_secs));
         content.push_str(&format!("outpoint {:.6}\n", r.out_secs));
     }
-    std::fs::write(&list_file, &content).map_err(|e| e.to_string())?;
-    let list_str = list_file.to_string_lossy().to_string();
+    std::fs::write(&list_str, &content).map_err(|e| e.to_string())?;
 
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -1507,9 +1657,7 @@ pub async fn export_concat_audio(
         "-1".into(),
         output_path,
     ]);
-    let result = run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await;
-    let _ = std::fs::remove_file(&list_file);
-    result
+    run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await
 }
 
 // ---- GIF + PNG export ----
@@ -1552,6 +1700,7 @@ pub async fn export_clip_gif(
     speed: Option<f64>,
     target_width: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     let duration = (out_secs - in_secs).max(0.0);
     if duration < 0.05 {
         return Err("selection too short".into());
@@ -1593,6 +1742,7 @@ pub async fn export_concat_gif(
     output_path: String,
     target_width: Option<u32>,
 ) -> Result<(), String> {
+    begin_export(&src_path, &output_path)?;
     if regions.is_empty() {
         return Err("no regions to concat".into());
     }
@@ -1617,11 +1767,11 @@ pub async fn export_concat_gif(
         audio_encode: false,
     };
     let start = std::time::Instant::now();
-    let mut temp_segments: Vec<PathBuf> = Vec::with_capacity(regions.len());
+    let mut temps = TempFiles::default();
+    let mut temp_segments: Vec<String> = Vec::with_capacity(regions.len());
     let mut produced_secs: f64 = 0.0;
     for (idx, region) in regions.iter().enumerate() {
-        let seg_path = temp_dir.join(format!("seg-gif-{}-{}.mp4", stamp, idx));
-        let seg_str = seg_path.to_string_lossy().to_string();
+        let seg_str = temps.add(temp_dir.join(format!("seg-gif-{}-{}.mp4", stamp, idx)));
         // A GIF has no audio: zero tracks keeps it out of the segments too.
         if let Err(e) = cut_segment(
             &app,
@@ -1635,12 +1785,9 @@ pub async fn export_concat_gif(
         )
         .await
         {
-            for s in &temp_segments {
-                let _ = std::fs::remove_file(s);
-            }
-            return Err(format!("region {} cut failed: {}", idx + 1, e));
+            return Err(cut_error(idx + 1, e));
         }
-        temp_segments.push(seg_path);
+        temp_segments.push(seg_str);
         produced_secs += region.effective_duration();
         let progress = (produced_secs / total_duration * 0.7).clamp(0.0, 0.7);
         let _ = app.emit(
@@ -1653,19 +1800,13 @@ pub async fn export_concat_gif(
     }
 
     // Stage 2: build a concat list, run through palette pipeline.
-    let list_file = temp_dir.join(format!("concat-gif-{}.txt", stamp));
+    let list_str = temps.add(temp_dir.join(format!("concat-gif-{}.txt", stamp)));
     let mut content = String::new();
     for seg in &temp_segments {
-        let escaped = escape_concat_path(&seg.to_string_lossy())?;
+        let escaped = escape_concat_path(seg)?;
         content.push_str(&format!("file '{}'\n", escaped));
     }
-    if let Err(e) = std::fs::write(&list_file, &content) {
-        for s in &temp_segments {
-            let _ = std::fs::remove_file(s);
-        }
-        return Err(e.to_string());
-    }
-    let list_str = list_file.to_string_lossy().to_string();
+    std::fs::write(&list_str, &content).map_err(|e| e.to_string())?;
     // Stage 2 filter: only fps + scale + palette (per-region crop/speed already
     // applied in stage 1).
     let target = target_width.unwrap_or(GIF_DEFAULT_WIDTH);
@@ -1694,12 +1835,7 @@ pub async fn export_concat_gif(
         "0".into(),
         output_path,
     ];
-    let result = run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await;
-    let _ = std::fs::remove_file(&list_file);
-    for s in &temp_segments {
-        let _ = std::fs::remove_file(s);
-    }
-    result
+    run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await
 }
 
 /// Where a quick export goes: the export folder, a path per suggested file
@@ -2123,6 +2259,104 @@ mod tests {
             build_audio_filter_complex(&[], 2, "atempo=2.0000", true).stream_count(2),
             2
         );
+    }
+
+    // ----- output files -----
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clippy-export-test-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn partial_output_keeps_the_extension_last() {
+        let out = PartialOutput::new(r"C:\Clips\Exports\my.clip.mp4");
+        assert_eq!(
+            out.partial,
+            Path::new(r"C:\Clips\Exports\my.clip.partial.mp4")
+        );
+        let out = PartialOutput::new(
+            r"C:\Clips
+oext",
+        );
+        assert_eq!(
+            out.partial,
+            Path::new(
+                r"C:\Clips
+oext.partial"
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_export_leaves_nothing_and_keeps_what_was_there() {
+        let dir = scratch_dir("failed");
+        let dest = dir.join("clip.mp4");
+        std::fs::write(&dest, b"last week's export").unwrap();
+        {
+            let out = PartialOutput::new(&dest.to_string_lossy());
+            std::fs::write(out.path(), b"half an exp").unwrap();
+            // ffmpeg failed or was cancelled: `out` drops uncommitted.
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"last week's export");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no partial left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_export_replaces_the_destination() {
+        let dir = scratch_dir("finished");
+        let dest = dir.join("clip.mp4");
+        std::fs::write(&dest, b"old").unwrap();
+        let out = PartialOutput::new(&dest.to_string_lossy());
+        std::fs::write(out.path(), b"new").unwrap();
+        out.commit().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!dir.join("clip.partial.mp4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_files_go_when_the_export_ends() {
+        let dir = scratch_dir("temps");
+        let seg = dir.join("seg-0.mp4");
+        {
+            let mut temps = TempFiles::default();
+            let s = temps.add(seg.clone());
+            std::fs::write(&s, b"x").unwrap();
+            // A step that never wrote its file is fine too.
+            temps.add(dir.join("seg-1.mp4"));
+        }
+        assert!(!seg.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exporting_over_the_source_is_refused() {
+        let dir = scratch_dir("same");
+        let src = dir.join("Replay.mp4");
+        std::fs::write(&src, b"x").unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert!(same_file(&src, &src));
+        // Windows names are case-insensitive.
+        assert!(same_file(&src, &dir.join("replay.MP4")));
+        assert!(begin_export(&s(&src), &s(&dir.join("replay.mp4"))).is_err());
+        // A new name beside it, or the same name elsewhere, is a real export.
+        assert!(!same_file(&src, &dir.join("Replay_clip.mp4")));
+        assert!(begin_export(&s(&src), &s(&dir.join("Replay_clip.mp4"))).is_ok());
+        let sub = dir.join("Exports");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(!same_file(&src, &sub.join("Replay.mp4")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_cut_is_not_reported_as_a_failed_region() {
+        assert_eq!(cut_error(2, crate::ffmpeg::CANCELLED.into()), "cancelled");
+        assert_eq!(cut_error(2, "boom".into()), "region 2 cut failed: boom");
     }
 
     // ----- stitched exports: segments must match -----
