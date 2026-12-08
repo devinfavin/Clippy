@@ -423,23 +423,13 @@ pub fn resolve(cache_path: Option<&Path>) -> (ProbeResult, String) {
         }
     };
     let t0 = Instant::now();
-    let mut stalled = Vec::new();
-    let mut outcomes = Vec::new();
-    let mut healthy = None;
-    let mut bitrate_ratio = None;
-    for index in 0..count {
-        let outcome = run_probe_child(&exe, index);
-        outcomes.push(format!("#{index} {outcome}"));
-        match outcome {
-            ChildOutcome::Healthy(ratio) => {
-                healthy = Some(index);
-                bitrate_ratio = ratio;
-                break;
-            }
-            ChildOutcome::Stalled => stalled.push(index),
-            ChildOutcome::Failed(_) => {}
-        }
-    }
+    let Survey {
+        skip: stalled,
+        outcomes,
+        healthy,
+        bitrate_ratio,
+        any_failed,
+    } = survey(count, |index| run_probe_child(&exe, index));
     let ms = t0.elapsed().as_millis();
 
     let Some(healthy) = healthy else {
@@ -453,7 +443,9 @@ pub fn resolve(cache_path: Option<&Path>) -> (ProbeResult, String) {
             ),
         );
     };
-    if let (Some(path), Some(fingerprint)) = (cache_path, fingerprint) {
+    // A failed child may be a passing fault (see `survey`): skip its encoder
+    // now, but probe again next launch instead of remembering the verdict.
+    if let (Some(path), Some(fingerprint), false) = (cache_path, fingerprint, any_failed) {
         if let Ok(json) = serde_json::to_vec_pretty(&ProbeCache {
             version: CACHE_VERSION,
             fingerprint,
@@ -492,6 +484,50 @@ fn fingerprint(count: usize) -> Option<String> {
         "{:04x}:{:04x}:{umd:#x}:{count}",
         desc.VendorId, desc.DeviceId
     ))
+}
+
+/// What probing the encoders in order found.
+struct Survey {
+    /// Encoders a worker must not be handed: every one before the healthy
+    /// one, since each of those stalled or failed.
+    skip: Vec<usize>,
+    outcomes: Vec<String>,
+    healthy: Option<usize>,
+    bitrate_ratio: Option<f64>,
+    any_failed: bool,
+}
+
+/// Probe encoders `0..count` in order until one is healthy.
+///
+/// An encoder whose child failed (crashed, timed out, never started) is
+/// skipped like one that stalled. It used to be left off the list, so with
+/// #0 failing and #1 healthy the worker was still handed #0, the default
+/// pick: the one encoder just seen not to work.
+fn survey(count: usize, mut probe: impl FnMut(usize) -> ChildOutcome) -> Survey {
+    let mut s = Survey {
+        skip: Vec::new(),
+        outcomes: Vec::new(),
+        healthy: None,
+        bitrate_ratio: None,
+        any_failed: false,
+    };
+    for index in 0..count {
+        let outcome = probe(index);
+        s.outcomes.push(format!("#{index} {outcome}"));
+        match outcome {
+            ChildOutcome::Healthy(ratio) => {
+                s.healthy = Some(index);
+                s.bitrate_ratio = ratio;
+                break;
+            }
+            ChildOutcome::Stalled => s.skip.push(index),
+            ChildOutcome::Failed(_) => {
+                s.skip.push(index);
+                s.any_failed = true;
+            }
+        }
+    }
+    s
 }
 
 enum ChildOutcome {
@@ -563,7 +599,41 @@ fn run_probe_child(exe: &Path, index: usize) -> ChildOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::compensated_kbps;
+    use super::{compensated_kbps, survey, ChildOutcome};
+
+    #[test]
+    fn an_encoder_whose_probe_failed_is_skipped_but_not_remembered() {
+        let s = survey(3, |i| match i {
+            0 => ChildOutcome::Failed("timed out".into()),
+            _ => ChildOutcome::Healthy(Some(2.3)),
+        });
+        assert_eq!(s.healthy, Some(1));
+        // Without #0 on the list the worker's default pick was #0.
+        assert_eq!(s.skip, vec![0]);
+        assert!(s.any_failed);
+        assert_eq!(s.bitrate_ratio, Some(2.3));
+        // It stopped at the healthy one.
+        assert_eq!(s.outcomes.len(), 2);
+    }
+
+    #[test]
+    fn a_stalled_encoder_is_skipped_and_may_be_remembered() {
+        let s = survey(3, |i| match i {
+            0 => ChildOutcome::Stalled,
+            _ => ChildOutcome::Healthy(None),
+        });
+        assert_eq!(
+            (s.healthy, s.skip.clone(), s.any_failed),
+            (Some(1), vec![0], false)
+        );
+    }
+
+    #[test]
+    fn no_healthy_encoder_is_reported_as_none() {
+        let s = survey(2, |_| ChildOutcome::Stalled);
+        assert_eq!(s.healthy, None);
+        assert_eq!(s.outcomes.len(), 2);
+    }
 
     #[test]
     fn compensation_divides_by_measured_ratio() {
