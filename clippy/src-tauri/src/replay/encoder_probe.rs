@@ -64,7 +64,9 @@ const RATIO_PREFIX: &str = "bitrate_ratio=";
 /// …or why calibration failed, surfaced in the probe summary.
 const CALIBRATION_ERROR_PREFIX: &str = "calibration_error=";
 /// Bumped when the cache's meaning changes, forcing a re-probe.
-const CACHE_VERSION: u32 = 2;
+/// 3: the mean-bitrate / GOP properties now reach the encoder (their GUIDs
+/// were wrong), so a ratio calibrated before that no longer applies.
+const CACHE_VERSION: u32 = 3;
 
 /// Child-process entry. If argv is `<exe> --probe-encoder <index>`, probe that
 /// encoder and return the process exit code; otherwise `None`.

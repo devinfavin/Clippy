@@ -11,12 +11,14 @@ pub mod windows_impl {
             Foundation::BOOL,
             Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
             Media::MediaFoundation::{
-                IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
-                IMFTransform, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-                MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-                MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-                MFVideoInterlace_Progressive, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+                eAVEncCommonRateControlMode_CBR, CODECAPI_AVEncCommonMeanBitRate,
+                CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, IMFActivate,
+                IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+                MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+                MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
+                MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+                MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+                MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
                 MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
                 MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
                 MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -28,55 +30,48 @@ pub mod windows_impl {
 
     // ----- Rate control plumbing -----
     //
-    // The same CODECAPI GUIDs (rate-control mode, mean bitrate, GOP size) can
-    // reach an encoder MFT through two different paths: `IMFAttributes` on the
-    // encoder's attribute store, or `ICodecAPI::SetValue`. Different vendors'
-    // MFTs honor different paths — and the failure mode is silent. We try the
-    // attribute path first (what OBS/Chromium/ffmpeg use as primary), then fall
-    // back to ICodecAPI for any property that didn't land.
+    // The CODECAPI properties (rate-control mode, mean bitrate, GOP size) can
+    // reach an encoder MFT through two paths: `ICodecAPI::SetValue`, which
+    // answers with an HRESULT, or `IMFAttributes` on the encoder's attribute
+    // store, which accepts any key at all and so tells us nothing. Vendors'
+    // MFTs honor different paths, so both are used: the attributes before
+    // SetOutputType (where an MFT that reads them builds its rate-control
+    // pipeline), then ICodecAPI once the types are set. Only an ICodecAPI
+    // success is reported as confirmed.
     //
     // Why this matters: setting only `MF_MT_AVG_BITRATE` on the output type
     // leaves the AMD AMF MFT in its default quality-targeted VBR mode with
     // `peak_bitrate ≈ 2 × target`. Observed effect on a 30 Mbps target: ~55
     // Mbps actual on motion-heavy content, nearly doubling buffer RAM and
-    // saved-clip size. Setting CBR + mean bitrate via the attribute path makes
-    // AMD's MFT engage true CBR. The ICodecAPI route accepts the mode-change
-    // call (returns S_OK) but rejects the bitrate update with E_NOTIMPL, so
-    // the encoder never actually leaves VBR — see diag_2026-06-20 for the
-    // smoking gun. The GOP setter is the same plumbing gap; without it, the
-    // encoder picks its own GOP (~30 frames on AMD MFT, ~250 on others)
-    // regardless of the user's keyframe interval setting.
+    // saved-clip size. Without a GOP size the encoder picks its own (~30
+    // frames on AMD MFT, ~250 on others) regardless of the user's keyframe
+    // interval setting.
+    //
+    // History: until 2026-12 the mean-bitrate and GOP-size GUIDs here were
+    // hand-typed and wrong (only the rate-control-mode one was right). The
+    // attribute store took the bogus keys without complaint, which was logged
+    // as success and switched off the ICodecAPI attempt — and when ICodecAPI
+    // had been tried with them earlier it answered E_NOTIMPL, which read as
+    // "AMD rejects bitrate/GOP over ICodecAPI". So neither property ever
+    // reached any encoder. The GUIDs now come from the `windows` crate. What
+    // the encoders do with the real ones is for the diag line to say;
+    // `KeyframeEnforcer` and the probe's bitrate calibration stay in place
+    // either way, since both measure rather than assume.
     //
     // `MF_LOW_LATENCY = 1` on the attribute store tells the MFT we're a live
     // workload; without it AMD's MFT picks a transcode-quality preset that
     // biases toward overshooting target bitrate even in CBR mode.
     //
-    // `windows-rs 0.58`'s Media-Audio / MediaFoundation feature set doesn't
-    // expose `ICodecAPI` or the rate-control codec API GUIDs. Pulling in
-    // `Win32_Media_DirectShow` to get them adds noticeable compile time and
-    // disk size for a single interface, so we hand-roll the COM vtable call
-    // here the same way `process_loopback.rs` does for
-    // `IActivateAudioInterfaceCompletionHandler`. The attribute path goes
-    // through `IMFAttributes::SetUINT32` which the crate does expose, so only
-    // the fallback path needs the hand-rolled vtable.
+    // `ICodecAPI::SetValue` takes a VARIANT, which would pull another
+    // `windows` feature in for one call, so the call goes through the vtable
+    // by hand the same way `process_loopback.rs` does for
+    // `IActivateAudioInterfaceCompletionHandler`.
 
     /// ICodecAPI IID — {901db4c7-31ce-41a2-85dc-8fa0bf41b8da}.
     const IID_ICODECAPI: GUID = GUID::from_u128(0x901db4c7_31ce_41a2_85dc_8fa0bf41b8da);
 
-    /// CODECAPI_AVEncCommonRateControlMode — selects CBR / VBR / quality.
-    /// Value type: VT_UI4. Use `RATE_CONTROL_CBR` (= 0) for constant bitrate.
-    const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
-        GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
-    /// CODECAPI_AVEncCommonMeanBitRate — target bitrate in bits/sec. VT_UI4.
-    /// {F7222374-2144-4815-B550-A37F8E1B1B23}, per Windows SDK codecapi.h.
-    const CODECAPI_AVENC_COMMON_MEAN_BIT_RATE: GUID =
-        GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e1b1b23);
-    /// CODECAPI_AVEncMPVGOPSize — GOP size in frames. VT_UI4.
-    const CODECAPI_AVENC_MPV_GOP_SIZE: GUID =
-        GUID::from_u128(0x95f31b26_95a4_4a3a_b2a9_7e83a8c7d0a3);
-
     /// eAVEncCommonRateControlMode_CBR — constant-bitrate rate control.
-    const RATE_CONTROL_CBR: u32 = 0;
+    const RATE_CONTROL_CBR: u32 = eAVEncCommonRateControlMode_CBR.0 as u32;
 
     /// `ICodecAPI::SetValue` for a VT_UI4 parameter. QueryInterface from the
     /// IMFTransform (most HW H.264 encoder MFTs implement ICodecAPI on the
@@ -597,10 +592,10 @@ pub mod windows_impl {
             notes: String::new(),
         };
 
-        // Attribute-path rate control. AMD's AMF MFT honors these GUIDs here
-        // even though it returns E_NOTIMPL for the same GUIDs via ICodecAPI.
-        // Set BEFORE SetOutputType so the encoder's internal mode selection
-        // sees them when it builds its rate-control pipeline.
+        // Attribute-path rate control. Set BEFORE SetOutputType so an MFT
+        // that reads these sees them when it builds its rate-control
+        // pipeline. A successful SetUINT32 only means the store took the key
+        // (it takes any), so `attr` in the report means "sent, unconfirmed".
         unsafe {
             match attrs.SetUINT32(&MF_LOW_LATENCY, 1) {
                 Ok(()) => report.low_latency_set = true,
@@ -608,7 +603,7 @@ pub mod windows_impl {
                     .notes
                     .push_str(&format!("attr/low-latency: {:#x}; ", e.code().0 as u32)),
             }
-            match attrs.SetUINT32(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, RATE_CONTROL_CBR) {
+            match attrs.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, RATE_CONTROL_CBR) {
                 Ok(()) => {
                     report.cbr_set = true;
                     report.cbr_source = Some("attr");
@@ -617,7 +612,7 @@ pub mod windows_impl {
                     .notes
                     .push_str(&format!("attr/rate-mode: {:#x}; ", e.code().0 as u32)),
             }
-            match attrs.SetUINT32(&CODECAPI_AVENC_COMMON_MEAN_BIT_RATE, target_bps) {
+            match attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, target_bps) {
                 Ok(()) => {
                     report.bitrate_set = true;
                     report.bitrate_source = Some("attr");
@@ -627,7 +622,7 @@ pub mod windows_impl {
                     .push_str(&format!("attr/mean-bitrate: {:#x}; ", e.code().0 as u32)),
             }
             if let Some(gop_frames) = gop_frames_planned {
-                match attrs.SetUINT32(&CODECAPI_AVENC_MPV_GOP_SIZE, gop_frames) {
+                match attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames) {
                     Ok(()) => {
                         report.gop_set = true;
                         report.gop_source = Some("attr");
@@ -675,56 +670,41 @@ pub mod windows_impl {
             encoder.SetInputType(0, &input_type, 0)?;
         }
 
-        // ICodecAPI fallback. Only runs for properties the attribute path
-        // didn't take. NVENC builds and the Microsoft software H.264 MFT
-        // historically prefer this route for some properties; AMD AMF MFT
-        // rejects mean-bitrate / GOP here with E_NOTIMPL — that's the failure
-        // mode this dual-path setup exists to work around.
+        // ICodecAPI path, for every property whatever the attribute path
+        // said: this is the one that answers. A success upgrades the report's
+        // source to `icodecapi`; a refusal leaves it at `attr` and puts the
+        // HRESULT in the notes.
         unsafe {
-            if !report.cbr_set {
-                match icodecapi_set_value_u32(
-                    &encoder,
-                    &CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE,
-                    RATE_CONTROL_CBR,
-                ) {
-                    Ok(()) => {
-                        report.cbr_set = true;
-                        report.cbr_source = Some("icodecapi");
-                    }
-                    Err(e) => report
-                        .notes
-                        .push_str(&format!("icodecapi/rate-mode: {e}; ")),
+            match icodecapi_set_value_u32(
+                &encoder,
+                &CODECAPI_AVEncCommonRateControlMode,
+                RATE_CONTROL_CBR,
+            ) {
+                Ok(()) => {
+                    report.cbr_set = true;
+                    report.cbr_source = Some("icodecapi");
                 }
+                Err(e) => report
+                    .notes
+                    .push_str(&format!("icodecapi/rate-mode: {e}; ")),
             }
-            if !report.bitrate_set {
-                match icodecapi_set_value_u32(
-                    &encoder,
-                    &CODECAPI_AVENC_COMMON_MEAN_BIT_RATE,
-                    target_bps,
-                ) {
-                    Ok(()) => {
-                        report.bitrate_set = true;
-                        report.bitrate_source = Some("icodecapi");
-                    }
-                    Err(e) => report
-                        .notes
-                        .push_str(&format!("icodecapi/mean-bitrate: {e}; ")),
+            match icodecapi_set_value_u32(&encoder, &CODECAPI_AVEncCommonMeanBitRate, target_bps) {
+                Ok(()) => {
+                    report.bitrate_set = true;
+                    report.bitrate_source = Some("icodecapi");
                 }
+                Err(e) => report
+                    .notes
+                    .push_str(&format!("icodecapi/mean-bitrate: {e}; ")),
             }
             if let Some(gop_frames) = gop_frames_planned {
-                if !report.gop_set {
-                    match icodecapi_set_value_u32(
-                        &encoder,
-                        &CODECAPI_AVENC_MPV_GOP_SIZE,
-                        gop_frames,
-                    ) {
-                        Ok(()) => {
-                            report.gop_set = true;
-                            report.gop_source = Some("icodecapi");
-                            report.applied_gop_frames = Some(gop_frames);
-                        }
-                        Err(e) => report.notes.push_str(&format!("icodecapi/gop-size: {e}; ")),
+                match icodecapi_set_value_u32(&encoder, &CODECAPI_AVEncMPVGOPSize, gop_frames) {
+                    Ok(()) => {
+                        report.gop_set = true;
+                        report.gop_source = Some("icodecapi");
+                        report.applied_gop_frames = Some(gop_frames);
                     }
+                    Err(e) => report.notes.push_str(&format!("icodecapi/gop-size: {e}; ")),
                 }
             }
         }
@@ -742,16 +722,14 @@ pub mod windows_impl {
     /// looks like 2× the configured value" or "GOP isn't where I asked" is
     /// directly visible in the diag log without rerunning. Field semantics:
     ///
-    /// - `cbr_set` / `bitrate_set` / `gop_set`: did the matching setter
-    ///   land via either path. If `cbr_set && bitrate_set`, the encoder
-    ///   should be honoring the configured kbps; if not, it's in its default
-    ///   mode (typically quality-VBR with peak = 2× target) and will overshoot.
-    /// - `cbr_source` / `bitrate_source` / `gop_source`: which path actually
-    ///   took. `Some("attr")` = `IMFAttributes::SetUINT32` worked; this is
-    ///   the AMD AMF MFT path. `Some("icodecapi")` = the hand-rolled
-    ///   `ICodecAPI::SetValue` fallback worked; this is the SW MFT / older
-    ///   NVENC path. `None` = neither — the property is in the encoder's
-    ///   default state.
+    /// - `cbr_set` / `bitrate_set` / `gop_set`: was the property sent by
+    ///   either path.
+    /// - `cbr_source` / `bitrate_source` / `gop_source`: how far it got.
+    ///   `Some("icodecapi")` = `ICodecAPI::SetValue` returned success, so the
+    ///   encoder accepted it. `Some("attr")` = only the attribute store took
+    ///   it, which proves nothing — the encoder may or may not read it, and
+    ///   the notes say why ICodecAPI refused. `None` = neither; the property
+    ///   is in the encoder's default state.
     /// - `low_latency_set`: did `MF_LOW_LATENCY = 1` land. AMD's MFT needs
     ///   this on top of CBR to actually discipline its rate-control loop;
     ///   without it the encoder picks a transcode-quality preset.

@@ -538,10 +538,10 @@ fn run_worker(
     );
     // Surface the rate-control outcome so a "bitrate looks 2× wrong" or "GOP
     // wasn't applied" is one line away in the diag log. Each label carries
-    // the path that landed (`attr` = IMFAttributes; `icodecapi` = the
-    // hand-rolled fallback) so the AMD-specific failure where ICodecAPI
-    // accepts CBR mode but rejects the bitrate value is immediately visible.
-    // `DEFAULT` means neither path took and the encoder is on its own.
+    // how far the property got: `icodecapi` = the encoder accepted it;
+    // `attr` = only written to the attribute store, unconfirmed (the notes
+    // carry ICodecAPI's refusal). `DEFAULT` means it was never sent and the
+    // encoder is on its own.
     let cbr_label = match rate_report.cbr_source {
         Some(src) => format!("CBR({src})"),
         None => "DEFAULT".to_string(),
