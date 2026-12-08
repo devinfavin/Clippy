@@ -7,7 +7,7 @@ use crate::replay::games::{self, GameAllowlist};
 use crate::replay::worker::{CaptureTarget, WorkerHandle};
 use crate::replay::{ReplaySettings, ReplayStatus};
 
-use super::{diag_focus_title, CoordEvent, SaveSnapshot, WorkerPerfRow};
+use super::{diag_focus_title, CoordEvent, Kept, SaveSnapshot, WorkerPerfRow};
 
 struct WorkerEntry {
     handle: WorkerHandle,
@@ -69,6 +69,9 @@ pub(super) fn run_per_window(
     // this. Stays set when focus drifts to a non-game (Discord, browser, etc.)
     // so the save hotkey still fires against the last game played.
     let mut last_game_hwnd: Option<isize> = None;
+    // The buffer of a save target that ended by itself (see `Kept`): what
+    // the hotkey saves while there is no live target.
+    let mut kept: Kept<SaveSnapshot> = Kept::new();
     // Dedup state for non-game focus diag entries. Without this the log fills
     // with `focus → non-game <hwnd X>` lines as the user alt-tabs through
     // Discord/Steam/browser overlays — observed ~80% of all entries in a
@@ -228,6 +231,12 @@ pub(super) fn run_per_window(
                 }
 
                 last_game_hwnd = Some(hwnd);
+                if kept.clear() {
+                    crate::diag(
+                        &app,
+                        "[replay] the kept buffer is released — a live game is the save target again",
+                    );
+                }
             }
 
             Ok(CoordEvent::Snapshot(reply)) => {
@@ -241,7 +250,12 @@ pub(super) fn run_per_window(
                         width: entry.handle.enc_width,
                         height: entry.handle.enc_height,
                     }),
-                    None => Err("no game has been captured this session — focus a game in the allowlist first".into()),
+                    // No live target: a game that just closed or crashed is
+                    // still saveable from what its worker left behind.
+                    None => match kept.get() {
+                        Some(snapshot) => Ok(snapshot.clone()),
+                        None => Err("no game has been captured this session — focus a game in the allowlist first".into()),
+                    },
                 };
                 let _ = reply.send(result);
             }
@@ -297,6 +311,35 @@ pub(super) fn run_per_window(
                 lru.retain(|x| *x != h);
                 if last_game_hwnd == Some(h) {
                     last_game_hwnd = None;
+                    // It was the save target: keep what it had buffered.
+                    if let Some(last) = entry.handle.take_last_buffer() {
+                        let secs = match (last.video.first(), last.video.last()) {
+                            (Some(a), Some(b)) => (b.pts - a.pts).max(0) / 10_000_000,
+                            _ => 0,
+                        };
+                        if !last.video.is_empty() {
+                            crate::diag(
+                                &app,
+                                format!(
+                                    "[replay] \"{}\" ended — its last {secs}s stay saveable with the hotkey for {} min, or until another game is captured",
+                                    entry.title,
+                                    super::KEEP_ENDED_BUFFER.as_secs() / 60
+                                ),
+                            );
+                            kept.keep(
+                                SaveSnapshot {
+                                    packets: last.video,
+                                    audio_tracks: last.audio_tracks,
+                                    fps: entry.handle.fps,
+                                    window_title: entry.title.clone(),
+                                    encoder_name: entry.handle.encoder_name.clone(),
+                                    width: entry.handle.enc_width,
+                                    height: entry.handle.enc_height,
+                                },
+                                std::time::Instant::now(),
+                            );
+                        }
+                    }
                 }
 
                 // Auto-respawn when the dead worker's window is still the
@@ -339,6 +382,8 @@ pub(super) fn run_per_window(
                                 );
                                 lru.insert(0, h);
                                 last_game_hwnd = Some(h);
+                                // Capturing again: the new buffer is the target.
+                                kept.clear();
                             }
                             Err(e) => {
                                 crate::diag(
@@ -353,6 +398,13 @@ pub(super) fn run_per_window(
                     }
                 }
             }
+        }
+
+        if kept.expire(std::time::Instant::now()) {
+            crate::diag(
+                &app,
+                "[replay] the kept buffer of the game that ended is released — its time is up",
+            );
         }
 
         // Refresh exported status from whichever worker is currently the save

@@ -142,6 +142,9 @@ pub struct WorkerPerf {
 pub struct WorkerHandle {
     cmd_tx: mpsc::SyncSender<WorkerCmd>,
     join_handle: Option<thread::JoinHandle<()>>,
+    /// What the worker had buffered when it ended by itself (window closed,
+    /// game crashed, a watchdog). Empty while it runs and after a Stop.
+    last_buffer: Arc<Mutex<Option<WorkerSnapshot>>>,
     status: Arc<Mutex<ReplayStatus>>,
     /// Latest 30s rollup. Updated by the worker thread; read by the
     /// coordinator (for `get_diagnostics`) and never mutated externally.
@@ -170,6 +173,8 @@ impl WorkerHandle {
         let status_thread = Arc::clone(&status);
         let perf = Arc::new(Mutex::new(WorkerPerf::default()));
         let perf_thread = Arc::clone(&perf);
+        let last_buffer = Arc::new(Mutex::new(None));
+        let last_buffer_thread = Arc::clone(&last_buffer);
         // Extra clones held for the panic handler so we can still publish
         // diagnostics + reset status if `run_worker` unwinds.
         let status_panic = Arc::clone(&status);
@@ -189,6 +194,7 @@ impl WorkerHandle {
                         cmd_rx,
                         status_thread,
                         perf_thread,
+                        last_buffer_thread,
                         init_tx,
                         app,
                     );
@@ -239,6 +245,7 @@ impl WorkerHandle {
         Ok(WorkerHandle {
             cmd_tx,
             join_handle: Some(join_handle),
+            last_buffer,
             status,
             perf,
             enc_width,
@@ -266,6 +273,16 @@ impl WorkerHandle {
         // Bounded: a worker stuck in a driver call never answers, and the
         // save must fail with an error instead of waiting on it forever.
         threads::reply_within(&reply_rx, threads::WORKER_REPLY_LIMIT, "the capture worker")?
+    }
+
+    /// The buffer a worker that ended by itself left behind, once. The game
+    /// closing or crashing is exactly when the last minute is wanted, and
+    /// the buffer used to go with the worker.
+    pub fn take_last_buffer(&self) -> Option<WorkerSnapshot> {
+        match self.last_buffer.lock() {
+            Ok(mut g) => g.take(),
+            Err(e) => e.into_inner().take(),
+        }
     }
 
     pub fn status(&self) -> ReplayStatus {
@@ -399,6 +416,102 @@ fn pacing_slot(elapsed_100ns: i64, frame_duration_pts: i64, next_slot: i64) -> O
     (slot >= next_slot).then_some(slot)
 }
 
+/// Every audio track a clip of this worker carries, as of now: the game's
+/// own, the worker's devices, then the session's device tracks and app
+/// channels rebased onto the worker's clock (`epoch`). Each is asked in
+/// turn and waits on its capture thread; one that doesn't answer is left
+/// out and logged.
+#[cfg(windows)]
+fn gather_audio_tracks(
+    game_mix: Option<&Arc<super::channels::ChannelCapture>>,
+    audio_handles: &[(super::audio::AudioCaptureHandle, String, String)],
+    app: &tauri::AppHandle,
+    epoch: Instant,
+) -> Vec<AudioTrackSnapshot> {
+    use tauri::Manager;
+    let mut audio_tracks: Vec<AudioTrackSnapshot> = Vec::new();
+    // Game first: the first track is the default one.
+    if let Some(mix) = game_mix {
+        match mix.snapshot(epoch) {
+            Ok(packets) if !packets.is_empty() => {
+                audio_tracks.push(AudioTrackSnapshot {
+                    format: mix.format().clone(),
+                    packets,
+                    name: mix.name().to_string(),
+                    device_id: String::new(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) => crate::diag(app, format!("[replay] game track left out: {e}")),
+        }
+    }
+    for (handle, name, device_id) in audio_handles.iter() {
+        match handle.snapshot() {
+            Ok(packets) => audio_tracks.push(AudioTrackSnapshot {
+                format: handle.format().clone(),
+                packets,
+                name: name.clone(),
+                device_id: device_id.clone(),
+            }),
+            Err(e) => crate::diag(app, format!("[replay] track \"{name}\" left out: {e}")),
+        }
+    }
+    // The session's device tracks, on this worker's
+    // clock — the same for every game's clips.
+    let devices = app
+        .try_state::<super::ReplayState>()
+        .and_then(|rs| {
+            rs.devices
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|d| d.tracks()))
+        })
+        .unwrap_or_default();
+    for d in devices {
+        match d.snapshot(epoch) {
+            Ok(packets) => audio_tracks.push(AudioTrackSnapshot {
+                format: d.format().clone(),
+                packets,
+                name: d.name.clone(),
+                device_id: d.device_id.clone(),
+            }),
+            Err(e) => crate::diag(
+                app,
+                format!("[replay] device \"{}\" left out: {e}", d.device_id),
+            ),
+        }
+    }
+    // App channels are session-wide; rebase them onto
+    // this worker's clock. Silent ones come back empty.
+    let channels = app
+        .try_state::<super::ReplayState>()
+        .and_then(|rs| {
+            rs.channels
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.captures()))
+        })
+        .unwrap_or_default();
+    for ch in channels {
+        match ch.snapshot(epoch) {
+            Ok(packets) if !packets.is_empty() => {
+                audio_tracks.push(AudioTrackSnapshot {
+                    format: ch.format().clone(),
+                    packets,
+                    name: ch.name().to_string(),
+                    device_id: String::new(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) => crate::diag(
+                app,
+                format!("[replay] channel \"{}\" left out: {e}", ch.name()),
+            ),
+        }
+    }
+    audio_tracks
+}
+
 #[cfg(windows)]
 fn run_worker(
     target: CaptureTarget,
@@ -406,6 +519,7 @@ fn run_worker(
     cmd_rx: mpsc::Receiver<WorkerCmd>,
     status: Arc<Mutex<ReplayStatus>>,
     perf: Arc<Mutex<WorkerPerf>>,
+    last_buffer: Arc<Mutex<Option<WorkerSnapshot>>>,
     init_tx: mpsc::SyncSender<Result<(u32, u32, u32, String), String>>,
     app: tauri::AppHandle,
 ) {
@@ -928,6 +1042,9 @@ fn run_worker(
     const CONTENT_MISMATCH_NOISE_PIXELS: i32 = 16;
     const CONTENT_MISMATCH_BAIL_FRAMES: u32 = 8;
 
+    // Told to stop (Stop, or the handle dropped), as opposed to ending by
+    // itself: only the latter leaves its buffer behind.
+    let mut told_to_stop = false;
     'main: loop {
         // 0. If the captured item went away (window closed, monitor unplugged),
         // exit the main loop. Coordinator's per-tick liveness sweep will then
@@ -1065,7 +1182,10 @@ fn run_worker(
         // 1. Drain control commands first so Stop/Save/Pause/Resume are responsive.
         loop {
             match cmd_rx.try_recv() {
-                Ok(WorkerCmd::Stop) => break 'main,
+                Ok(WorkerCmd::Stop) => {
+                    told_to_stop = true;
+                    break 'main;
+                }
                 Ok(WorkerCmd::Snapshot(reply)) => {
                     // Clone the video buffer on this thread (cheap — VideoPacket
                     // wraps Arc<[u8]>, so .cloned() is just refcount bumps), then
@@ -1080,96 +1200,12 @@ fn run_worker(
                     let _ = thread::Builder::new()
                         .name("clippy-replay-snapshot".into())
                         .spawn(move || {
-                            use tauri::Manager;
-                            let mut audio_tracks: Vec<AudioTrackSnapshot> = Vec::new();
-                            // Game first: the first track is the default one.
-                            if let Some(mix) = &game_for_thread {
-                                match mix.snapshot(epoch) {
-                                    Ok(packets) if !packets.is_empty() => {
-                                        audio_tracks.push(AudioTrackSnapshot {
-                                            format: mix.format().clone(),
-                                            packets,
-                                            name: mix.name().to_string(),
-                                            device_id: String::new(),
-                                        });
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => crate::diag(
-                                        &app_for_snap,
-                                        format!("[replay] game track left out: {e}"),
-                                    ),
-                                }
-                            }
-                            for (handle, name, device_id) in handles_for_thread.iter() {
-                                match handle.snapshot() {
-                                    Ok(packets) => audio_tracks.push(AudioTrackSnapshot {
-                                        format: handle.format().clone(),
-                                        packets,
-                                        name: name.clone(),
-                                        device_id: device_id.clone(),
-                                    }),
-                                    Err(e) => crate::diag(
-                                        &app_for_snap,
-                                        format!("[replay] track \"{name}\" left out: {e}"),
-                                    ),
-                                }
-                            }
-                            // The session's device tracks, on this worker's
-                            // clock — the same for every game's clips.
-                            let devices = app_for_snap
-                                .try_state::<super::ReplayState>()
-                                .and_then(|rs| {
-                                    rs.devices
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.as_ref().map(|d| d.tracks()))
-                                })
-                                .unwrap_or_default();
-                            for d in devices {
-                                match d.snapshot(epoch) {
-                                    Ok(packets) => audio_tracks.push(AudioTrackSnapshot {
-                                        format: d.format().clone(),
-                                        packets,
-                                        name: d.name.clone(),
-                                        device_id: d.device_id.clone(),
-                                    }),
-                                    Err(e) => crate::diag(
-                                        &app_for_snap,
-                                        format!(
-                                            "[replay] device \"{}\" left out: {e}",
-                                            d.device_id
-                                        ),
-                                    ),
-                                }
-                            }
-                            // App channels are session-wide; rebase them onto
-                            // this worker's clock. Silent ones come back empty.
-                            let channels = app_for_snap
-                                .try_state::<super::ReplayState>()
-                                .and_then(|rs| {
-                                    rs.channels
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.as_ref().map(|s| s.captures()))
-                                })
-                                .unwrap_or_default();
-                            for ch in channels {
-                                match ch.snapshot(epoch) {
-                                    Ok(packets) if !packets.is_empty() => {
-                                        audio_tracks.push(AudioTrackSnapshot {
-                                            format: ch.format().clone(),
-                                            packets,
-                                            name: ch.name().to_string(),
-                                            device_id: String::new(),
-                                        });
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => crate::diag(
-                                        &app_for_snap,
-                                        format!("[replay] channel \"{}\" left out: {e}", ch.name()),
-                                    ),
-                                }
-                            }
+                            let audio_tracks = gather_audio_tracks(
+                                game_for_thread.as_ref(),
+                                &handles_for_thread,
+                                &app_for_snap,
+                                epoch,
+                            );
                             let _ = reply.send(Ok(WorkerSnapshot {
                                 video,
                                 audio_tracks,
@@ -1177,7 +1213,10 @@ fn run_worker(
                         });
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break 'main,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    told_to_stop = true;
+                    break 'main;
+                }
             }
         }
 
@@ -1374,6 +1413,20 @@ fn run_worker(
         }
     }
 
+    // Ended by itself: leave the buffer for the coordinator, which keeps a
+    // closed or crashed game saveable for a while. Gathered here, while the
+    // audio threads are still up.
+    if !told_to_stop && !buffer.is_empty() {
+        let snapshot = WorkerSnapshot {
+            video: buffer.iter().cloned().collect(),
+            audio_tracks: gather_audio_tracks(game_mix.as_ref(), &audio_handles, &app, epoch),
+        };
+        match last_buffer.lock() {
+            Ok(mut g) => *g = Some(snapshot),
+            Err(e) => *e.into_inner() = Some(snapshot),
+        }
+    }
+
     session.session.Close().ok();
     mf_shutdown();
 
@@ -1395,6 +1448,7 @@ fn run_worker(
     _cmd_rx: mpsc::Receiver<WorkerCmd>,
     _status: Arc<Mutex<ReplayStatus>>,
     _perf: Arc<Mutex<WorkerPerf>>,
+    _last_buffer: Arc<Mutex<Option<WorkerSnapshot>>>,
     init_tx: mpsc::SyncSender<Result<(u32, u32, u32, String), String>>,
     _app: tauri::AppHandle,
 ) {

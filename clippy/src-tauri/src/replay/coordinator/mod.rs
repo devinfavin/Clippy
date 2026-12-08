@@ -51,6 +51,47 @@ pub enum CaptureMode {
     Monitor(isize), // HMONITOR
 }
 
+/// How long a game that closed or crashed stays saveable.
+pub(super) const KEEP_ENDED_BUFFER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The last buffer of a save target whose worker ended by itself: the game
+/// was closed, it crashed, or a watchdog gave up on the capture. Kept so the
+/// save hotkey still has those last moments, until a new capture becomes the
+/// save target or [`KEEP_ENDED_BUFFER`] has passed. It is the buffer's own
+/// memory living on a little longer, not a copy.
+pub(super) struct Kept<T> {
+    slot: Option<(T, std::time::Instant)>,
+}
+
+impl<T> Kept<T> {
+    pub(super) fn new() -> Self {
+        Self { slot: None }
+    }
+
+    pub(super) fn keep(&mut self, value: T, now: std::time::Instant) {
+        self.slot = Some((value, now));
+    }
+
+    pub(super) fn get(&self) -> Option<&T> {
+        self.slot.as_ref().map(|(value, _)| value)
+    }
+
+    /// Let go of it. True if there was one.
+    pub(super) fn clear(&mut self) -> bool {
+        self.slot.take().is_some()
+    }
+
+    /// Let go of it once it is too old. True if that just happened.
+    pub(super) fn expire(&mut self, now: std::time::Instant) -> bool {
+        let old = self
+            .slot
+            .as_ref()
+            .is_some_and(|(_, since)| now.duration_since(*since) >= KEEP_ENDED_BUFFER);
+        old && self.clear()
+    }
+}
+
+#[derive(Clone)]
 pub struct SaveSnapshot {
     pub packets: Vec<VideoPacket>,
     pub audio_tracks: Vec<AudioTrackSnapshot>,
@@ -266,5 +307,44 @@ fn panic_payload_to_string(payload: &Box<dyn std::any::Any + Send>) -> String {
         s.clone()
     } else {
         "unknown panic payload".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_ended_buffer_is_kept_for_ten_minutes() {
+        let t0 = Instant::now();
+        let mut kept = Kept::new();
+        assert!(kept.get().is_none());
+        kept.keep("last fight", t0);
+        assert!(!kept.expire(t0 + Duration::from_secs(599)));
+        assert_eq!(kept.get(), Some(&"last fight"));
+        assert!(kept.expire(t0 + Duration::from_secs(600)));
+        assert!(kept.get().is_none());
+        // Nothing left to expire a second time.
+        assert!(!kept.expire(t0 + Duration::from_secs(700)));
+    }
+
+    #[test]
+    fn a_new_save_target_replaces_it() {
+        let mut kept = Kept::new();
+        assert!(!kept.clear());
+        kept.keep(1, Instant::now());
+        assert!(kept.clear());
+        assert!(kept.get().is_none());
+    }
+
+    #[test]
+    fn a_later_ended_buffer_takes_its_place_and_its_own_clock() {
+        let t0 = Instant::now();
+        let mut kept = Kept::new();
+        kept.keep("first", t0);
+        kept.keep("second", t0 + Duration::from_secs(500));
+        assert!(!kept.expire(t0 + Duration::from_secs(700)));
+        assert_eq!(kept.get(), Some(&"second"));
     }
 }
