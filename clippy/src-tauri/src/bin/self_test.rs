@@ -196,6 +196,25 @@ fn main() {
         ),
     );
 
+    // 5b. Restarting a capture session on a picture that isn't changing:
+    // what the worker's no-new-frames watchdog relies on.
+    let r = run(
+        "capture_restart_on_still_picture",
+        false,
+        pretty,
+        check_capture_restart,
+    );
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 6. MF startup + shutdown.
     let r = run("mf_startup_shutdown", true, pretty, check_mf_lifecycle);
     tally(
@@ -566,6 +585,106 @@ fn check_wgc_window() -> Result<String, String> {
         }
     }
     Err(last_err.unwrap_or_else(|| "no usable HWND for window capture".into()))
+}
+
+/// The premise of the worker's no-new-frames watchdog, on this machine: WGC
+/// sends nothing while a picture stays the same, and a *new* session on the
+/// same item delivers one frame at once all the same. Captures a small
+/// window of our own that never repaints.
+#[cfg(windows)]
+fn check_capture_restart() -> Result<String, String> {
+    use clippy_lib::replay::capture::windows_impl::{
+        capture_item_for_hwnd, create_d3d11_device, open_capture_session_for, CaptureSession,
+    };
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG,
+        PM_REMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    fn pump() {
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    /// Frames arriving within `window`, and the delay to the first.
+    fn frames_within(session: &CaptureSession, window: Duration) -> (u32, Option<Duration>) {
+        let t0 = Instant::now();
+        let (mut n, mut first) = (0, None);
+        while t0.elapsed() < window {
+            pump();
+            while let Ok(frame) = session.frame_pool.TryGetNextFrame() {
+                n += 1;
+                first.get_or_insert(t0.elapsed());
+                let _ = frame.Close();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (n, first)
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            w!("STATIC"),
+            w!("clippy self-test"),
+            WS_POPUP | WS_VISIBLE,
+            40,
+            40,
+            320,
+            180,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(|e| format!("create window: {e}"))?;
+    let result = (|| {
+        // Let it paint and settle before watching for frames.
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(300) {
+            pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let bundle = create_d3d11_device().map_err(|e| format!("D3D11: {e}"))?;
+        let item = capture_item_for_hwnd(HWND(hwnd.0)).map_err(|e| format!("capture item: {e}"))?;
+        let mut session =
+            open_capture_session_for(&item, &bundle.device).map_err(|e| format!("session: {e}"))?;
+
+        let (first_n, first_at) = frames_within(&session, Duration::from_millis(1000));
+        let first_at = first_at.ok_or("a new session delivered no frame within 1 s")?;
+        // Now nothing changes: this is the silence the watchdog sees.
+        let (quiet_n, _) = frames_within(&session, Duration::from_millis(1500));
+
+        session
+            .restart(&item, &bundle.device)
+            .map_err(|e| format!("restart: {e}"))?;
+        let (again_n, again_at) = frames_within(&session, Duration::from_millis(1000));
+        let _ = session.session.Close();
+        let again_at = again_at
+            .ok_or("the restarted session delivered no frame within 1 s on a still picture")?;
+        if quiet_n > 2 {
+            return Err(format!(
+                "the window was not still ({quiet_n} frames in 1.5 s), so the restart proves nothing"
+            ));
+        }
+        Ok(format!(
+            "still window: first frame after {} ms ({first_n} in 1 s), then {quiet_n} in 1.5 s · restarted: frame after {} ms ({again_n} in 1 s)",
+            first_at.as_millis(),
+            again_at.as_millis()
+        ))
+    })();
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    result
 }
 
 #[cfg(windows)]

@@ -122,6 +122,25 @@ pub mod windows_impl {
         pub item_size: windows::Graphics::SizeInt32,
     }
 
+    impl CaptureSession {
+        /// Close this session and open a new one on the same item.
+        ///
+        /// A new session always delivers one frame straight away, whatever
+        /// is on screen. That is what tells a picture that isn't changing
+        /// (WGC only sends frames when it does) from a session that died.
+        /// On an error the old session is already closed.
+        pub fn restart(
+            &mut self,
+            item: &GraphicsCaptureItem,
+            d3d_device: &ID3D11Device,
+        ) -> Result<()> {
+            let _ = self.session.Close();
+            let _ = self.frame_pool.Close();
+            *self = open_capture_session_for(item, d3d_device)?;
+            Ok(())
+        }
+    }
+
     /// Open a WGC capture session on the given item. Used by both window and
     /// monitor capture paths.
     pub fn open_capture_session_for(

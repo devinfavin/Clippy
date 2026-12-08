@@ -17,6 +17,61 @@ use super::buffer::VideoPacket;
 use super::threads;
 use super::{ReplaySettings, ReplayStatus};
 
+/// Rollup windows with no new frame before the watchdog acts (~60 s).
+const QUIET_WINDOWS_BEFORE_ACTING: u32 = 2;
+
+/// What the no-new-frames watchdog decides at a rollup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureVerdict {
+    Fine,
+    /// The encoder stopped asking for input, so capture was never polled.
+    EncoderStalled,
+    /// No new frame for a while, encoder healthy: open a new capture
+    /// session, which always delivers one frame if capture works at all.
+    RestartCapture,
+    /// A new session delivered nothing either.
+    CaptureDead,
+}
+
+/// Tells a picture that isn't changing from a capture that has died.
+///
+/// WGC sends a frame only when the picture changes, so a paused game, a
+/// loading screen or an idle desktop is a long run of no frames at all. The
+/// watchdog used to take 60 s of that for dead capture and end the worker,
+/// and the game's whole buffer with it (in monitor mode, the session). Now
+/// it restarts the capture session in place, keeping the encoder and the
+/// buffer, and only gives up if the new session stays silent too.
+#[derive(Debug, Default)]
+struct CaptureWatch {
+    quiet_windows: u32,
+    /// Restarted, and no frame seen since.
+    restarted: bool,
+}
+
+impl CaptureWatch {
+    /// Called once per rollup with that window's counts.
+    fn rollup(&mut self, captured: u32, need_input: u32) -> CaptureVerdict {
+        if captured > 0 {
+            *self = Self::default();
+            return CaptureVerdict::Fine;
+        }
+        self.quiet_windows = self.quiet_windows.saturating_add(1);
+        if self.quiet_windows < QUIET_WINDOWS_BEFORE_ACTING {
+            return CaptureVerdict::Fine;
+        }
+        if need_input == 0 {
+            return CaptureVerdict::EncoderStalled;
+        }
+        if self.restarted {
+            return CaptureVerdict::CaptureDead;
+        }
+        // One more quiet window after the restart is enough to call it.
+        self.restarted = true;
+        self.quiet_windows = QUIET_WINDOWS_BEFORE_ACTING - 1;
+        CaptureVerdict::RestartCapture
+    }
+}
+
 /// What `Snapshot` returns: the video buffer plus zero or more audio tracks.
 pub struct WorkerSnapshot {
     pub video: Vec<VideoPacket>,
@@ -499,7 +554,7 @@ fn run_worker(
 
     let (
         bundle,
-        session,
+        mut session,
         vp,
         encoder,
         _device_manager,
@@ -846,13 +901,13 @@ fn run_worker(
     // Liveness watchdogs. WGC silently fails for some games when they switch
     // to fullscreen-exclusive or get minimized in ways the `Closed` event
     // doesn't fire for; the encoder happily keeps spinning at 60fps with
-    // duplicated NV12 frames, producing unbounded duplicate-frame output and
-    // (worse) skewing the video PTS clock vs the wall-clock audio capture,
-    // causing audio desync on save. Track consecutive 30s rollup windows
-    // where (a) WGC produced zero new frames or (b) the encoder produced
-    // zero packets despite frames being submitted; bail after the second
-    // consecutive bad window (~60s) so the coordinator can reap the worker.
-    let mut consecutive_zero_cap_windows: u32 = 0;
+    // duplicated NV12 frames. Two things are watched over consecutive 30s
+    // rollup windows: (a) WGC producing zero new frames, which is also what
+    // an unchanging picture looks like (see `CaptureWatch`), and (b) the
+    // encoder producing zero packets despite frames being submitted, which
+    // ends the worker after the second bad window (~60s) so the coordinator
+    // can reap it.
+    let mut capture_watch = CaptureWatch::default();
     let mut consecutive_zero_pkts_windows: u32 = 0;
     const DEAD_CAPTURE_BAIL_AFTER_WINDOWS: u32 = 2;
 
@@ -924,34 +979,68 @@ fn run_worker(
                 ),
             );
 
-            // Dead-capture watchdog. If WGC produced zero new frames this
-            // window, increment the strike counter; otherwise reset it. Same
-            // for encoder output. Bail after 2 strikes so we can recover from
-            // exotic states without false-positive on a 30s alt-tab away.
-            if c_captured == 0 {
-                consecutive_zero_cap_windows = consecutive_zero_cap_windows.saturating_add(1);
-            } else {
-                consecutive_zero_cap_windows = 0;
-            }
+            // Encoder-output watchdog: frames went in and nothing came out.
             if c_submitted > 0 && c_packets == 0 {
                 consecutive_zero_pkts_windows = consecutive_zero_pkts_windows.saturating_add(1);
             } else {
                 consecutive_zero_pkts_windows = 0;
             }
-            if consecutive_zero_cap_windows >= DEAD_CAPTURE_BAIL_AFTER_WINDOWS {
-                let secs = DEAD_CAPTURE_BAIL_AFTER_WINDOWS * (ROLLUP_INTERVAL.as_secs() as u32);
-                let why = if c_need_input == 0 {
-                    "the encoder stopped requesting input (MFT stalled — `clippy-self-test` encode_pipeline reproduces this); capture was never asked for frames"
-                } else {
-                    "WGC capture produced zero new frames (likely fullscreen-exclusive switch or window state change WGC.Closed didn't fire for)"
-                };
-                crate::diag(
-                    &app,
-                    format!(
-                        "[replay] worker {target:?} bailing — {why} for {secs}s. Coordinator will respawn on next focus event."
-                    ),
-                );
-                break 'main;
+            // No-new-frames watchdog (see `CaptureWatch`).
+            match capture_watch.rollup(c_captured, c_need_input) {
+                CaptureVerdict::Fine => {}
+                CaptureVerdict::EncoderStalled => {
+                    crate::diag(
+                        &app,
+                        format!(
+                            "[replay] worker {target:?} bailing — the encoder stopped requesting input (MFT stalled — `clippy-self-test` encode_pipeline reproduces this); capture was never asked for frames. Coordinator will respawn on next focus event."
+                        ),
+                    );
+                    break 'main;
+                }
+                CaptureVerdict::RestartCapture => {
+                    let quiet_secs = QUIET_WINDOWS_BEFORE_ACTING * ROLLUP_INTERVAL.as_secs() as u32;
+                    match session.restart(&item, &bundle.device) {
+                        Ok(())
+                            if session.item_size.Width as u32 == pool_src_w
+                                && session.item_size.Height as u32 == pool_src_h =>
+                        {
+                            crate::diag(
+                                &app,
+                                format!(
+                                    "[replay] worker {target:?}: no new frames for {quiet_secs}s (a still picture, or capture stalled) — capture session restarted, buffer kept"
+                                ),
+                            );
+                        }
+                        Ok(()) => {
+                            crate::diag(
+                                &app,
+                                format!(
+                                    "[replay] worker {target:?} bailing — after {quiet_secs}s without frames the source is {}x{}, not {pool_src_w}x{pool_src_h}. Coordinator will respawn at the new size.",
+                                    session.item_size.Width, session.item_size.Height
+                                ),
+                            );
+                            break 'main;
+                        }
+                        Err(e) => {
+                            crate::diag(
+                                &app,
+                                format!(
+                                    "[replay] worker {target:?} bailing — no new frames for {quiet_secs}s and the capture session could not be reopened ({e})."
+                                ),
+                            );
+                            break 'main;
+                        }
+                    }
+                }
+                CaptureVerdict::CaptureDead => {
+                    crate::diag(
+                        &app,
+                        format!(
+                            "[replay] worker {target:?} bailing — a new capture session delivered no frame either (window minimized, or a state WGC.Closed didn't fire for). Coordinator will respawn on next focus event."
+                        ),
+                    );
+                    break 'main;
+                }
             }
             if consecutive_zero_pkts_windows >= DEAD_CAPTURE_BAIL_AFTER_WINDOWS {
                 crate::diag(
@@ -1356,6 +1445,62 @@ mod tests {
             t += 20_000 + (rng % 13_000) as i64; // 2.0–3.3 ms in 100 ns units
         }
         pts
+    }
+
+    /// Feed the watchdog `windows` rollups of an encoder that keeps asking
+    /// for input, with `captured(n)` new frames in window `n`.
+    fn watch(windows: u32, captured: impl Fn(u32) -> u32) -> Vec<CaptureVerdict> {
+        let mut w = CaptureWatch::default();
+        (0..windows).map(|n| w.rollup(captured(n), 1800)).collect()
+    }
+
+    #[test]
+    fn a_still_picture_never_ends_the_worker() {
+        use CaptureVerdict::*;
+        // Nothing moves for ten minutes. Each restart brings the one frame
+        // a new session always delivers, in the window after it.
+        let mut w = CaptureWatch::default();
+        let mut frame_due = false;
+        let mut restarts = 0;
+        for _ in 0..20 {
+            let verdict = w.rollup(u32::from(frame_due), 1800);
+            frame_due = verdict == RestartCapture;
+            restarts += u32::from(frame_due);
+            assert!(matches!(verdict, Fine | RestartCapture), "{verdict:?}");
+        }
+        assert!(restarts >= 2);
+    }
+
+    #[test]
+    fn dead_capture_ends_the_worker_once_a_restart_stays_silent() {
+        use CaptureVerdict::*;
+        assert_eq!(watch(3, |_| 0), vec![Fine, RestartCapture, CaptureDead]);
+    }
+
+    #[test]
+    fn frames_arriving_clear_the_watchdog() {
+        use CaptureVerdict::*;
+        // One quiet window (an alt-tab away) is nothing.
+        assert_eq!(watch(4, |n| u32::from(n % 2 == 1)), vec![Fine; 4]);
+        // A restart that worked starts the count over.
+        assert_eq!(
+            watch(6, |n| u32::from(n == 2)),
+            vec![
+                Fine,
+                RestartCapture,
+                Fine,
+                Fine,
+                RestartCapture,
+                CaptureDead
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stalled_encoder_is_not_mistaken_for_a_still_picture() {
+        let mut w = CaptureWatch::default();
+        assert_eq!(w.rollup(0, 0), CaptureVerdict::Fine);
+        assert_eq!(w.rollup(0, 0), CaptureVerdict::EncoderStalled);
     }
 
     #[test]
