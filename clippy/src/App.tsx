@@ -1313,10 +1313,18 @@ function Editor() {
       if (clips.length === 1) {
         outputPaths = [firstDest];
       } else {
-        const re = new RegExp(`^(.*?)(?:_\\d+)?\\.${ext}$`, "i");
-        const m = firstDest.match(re);
-        const base = m ? m[1] : firstDest.replace(new RegExp(`\\.${ext}$`, "i"), "");
-        outputPaths = clips.map((_, idx) => `${base}_${idx + 1}.${ext}`);
+        // name_1, name_2… beside the chosen file. Only that one file was
+        // confirmed in the dialog, so the backend numbers around any other
+        // name that's already taken instead of overwriting it.
+        try {
+          outputPaths = await invoke<string[]>("numbered_export_targets", {
+            firstDest,
+            count: clips.length,
+          });
+        } catch (e) {
+          setNotice(`Export failed: ${e}`);
+          return;
+        }
       }
     }
 

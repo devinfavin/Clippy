@@ -1945,16 +1945,74 @@ fn unique_targets(dir: &Path, names: &[String], exists: impl Fn(&Path) -> bool) 
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "clip".into());
-            let (stem, ext) = match name.rsplit_once('.') {
-                Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-                _ => (name.clone(), String::new()),
+            let path = free_path(dir, &name, &exists, &taken);
+            taken.push(path.clone());
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// `dir\name`, or `dir\stem (2).ext`, `(3)`… — the first that neither
+/// exists nor is in `taken`.
+fn free_path(dir: &Path, name: &str, exists: impl Fn(&Path) -> bool, taken: &[PathBuf]) -> PathBuf {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    let mut path = dir.join(name);
+    let mut n = 2;
+    while exists(&path) || taken.contains(&path) {
+        path = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    path
+}
+
+/// Where the clips of a multi-clip export go when the user picked a name in
+/// the save dialog: `name_1.ext`, `name_2.ext`… beside it.
+///
+/// The dialog asked about one file — the one it returned. Every other name
+/// is ours, so one that's already there is numbered around rather than
+/// overwritten (these used to be written straight over whatever a previous
+/// export had left under the same names).
+#[tauri::command]
+pub fn numbered_export_targets(first_dest: String, count: usize) -> Vec<String> {
+    numbered_targets(Path::new(&first_dest), count, |p| p.exists())
+}
+
+fn numbered_targets(
+    first_dest: &Path,
+    count: usize,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    let dir = first_dest.parent().unwrap_or(Path::new(""));
+    let stem = first_dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip".into());
+    let ext = first_dest
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    // "clip_1" in the dialog means "clip", numbered: don't make "clip_1_1".
+    let base = match stem.rsplit_once('_') {
+        Some((b, n)) if !b.is_empty() && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+            b.to_string()
+        }
+        _ => stem,
+    };
+    let confirmed = first_dest.to_string_lossy().to_lowercase();
+    let mut taken: Vec<PathBuf> = Vec::new();
+    (1..=count)
+        .map(|i| {
+            let name = format!("{base}_{i}{ext}");
+            let wanted = dir.join(&name);
+            // The one name the user was asked about, and said yes to.
+            let path = if wanted.to_string_lossy().to_lowercase() == confirmed {
+                wanted
+            } else {
+                free_path(dir, &name, &exists, &taken)
             };
-            let mut path = dir.join(&name);
-            let mut n = 2;
-            while exists(&path) || taken.contains(&path) {
-                path = dir.join(format!("{stem} ({n}){ext}"));
-                n += 1;
-            }
             taken.push(path.clone());
             path.to_string_lossy().into_owned()
         })
@@ -1977,6 +2035,38 @@ mod tests {
         // Two of the same name in one export get different files.
         let twice = unique_targets(dir, &["c.mp4".into(), "c.mp4".into()], |_| false);
         assert_eq!(twice[1], dir.join("c (2).mp4").to_string_lossy());
+    }
+
+    #[test]
+    fn multi_clip_names_only_overwrite_the_file_the_dialog_asked_about() {
+        let dir = Path::new(r"C:\Clips\Exports");
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        // A previous export of the same clip left three files.
+        let on_disk = [
+            dir.join("game_clip_1.mp4"),
+            dir.join("game_clip_2.mp4"),
+            dir.join("game_clip_3.mp4"),
+        ];
+        let exists = |q: &Path| on_disk.iter().any(|d| d == q);
+
+        // The dialog offered game_clip_1.mp4 and the user accepted replacing
+        // it. _2 and _3 were never asked about.
+        let got = numbered_targets(&dir.join("game_clip_1.mp4"), 3, exists);
+        assert_eq!(
+            got,
+            [
+                p("game_clip_1.mp4"),
+                p("game_clip_2 (2).mp4"),
+                p("game_clip_3 (2).mp4")
+            ]
+        );
+
+        // A name of the user's own: nothing was confirmed, numbering starts
+        // from it, and nothing on disk is touched.
+        let got = numbered_targets(&dir.join("highlights.mp4"), 2, exists);
+        assert_eq!(got, [p("highlights_1.mp4"), p("highlights_2.mp4")]);
+        let got = numbered_targets(&dir.join("game_clip.mp4"), 2, exists);
+        assert_eq!(got, [p("game_clip_1 (2).mp4"), p("game_clip_2 (2).mp4")]);
     }
 
     // ---------- build_audio_filter_complex coverage ----------

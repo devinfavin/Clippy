@@ -460,6 +460,7 @@ pub fn run() {
             clipboard::copy_frame_to_clipboard,
             clipboard::copy_files_to_clipboard,
             export::quick_export_targets,
+            export::numbered_export_targets,
             export::export_get_dir,
             export::export_set_dir,
             export::export_reset_dir,
