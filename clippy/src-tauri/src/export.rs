@@ -118,6 +118,7 @@ struct AudioMux {
     filter_complex: Option<String>,
     /// `-map` arguments. One per output audio stream. `[aN]` labels reference
     /// `filter_complex` outputs; `0:a:N?` / `0:a?` reference source streams.
+    /// Empty when the source has no audio: the output gets none either.
     maps: Vec<String>,
     /// `true` → caller emits `-c:a aac -b:a {bitrate}` (and a per-channel-pair
     /// bitrate scale if it wants). `false` → caller emits `-c:a copy`.
@@ -149,6 +150,14 @@ struct AudioMux {
 ///   layout preserved. A speed change re-encodes per stream with atempo
 ///   applied in the graph; tracks still stay separate.
 ///
+/// - **Every track muted.** The output still carries one stereo track, of
+///   silence. It's the first source track at zero gain, so it's exactly as
+///   long as the cut and follows the same speed change. (It used to be an
+///   `anullsrc`, which never ends, and neither did the export.)
+///
+/// - **No audio in the source** (`total_tracks == 0`). No audio in the
+///   output: there is nothing to map, and nothing to time silence against.
+///
 /// `post_mix_filters` is a comma-joined filter chain (e.g. `"atempo=2.0"`)
 /// produced by [`build_audio_post_mix_filters`]; pass `""` when there's
 /// nothing to apply after the mix stage.
@@ -160,6 +169,14 @@ fn build_audio_filter_complex(
     post_mix_filters: &str,
     preserve_multi_track: bool,
 ) -> AudioMux {
+    if total_tracks == 0 {
+        return AudioMux {
+            filter_complex: None,
+            maps: Vec::new(),
+            needs_encode: false,
+            downmix_to_stereo: false,
+        };
+    }
     let is_default_mix = track_mix.is_empty()
         || (track_mix.len() == total_tracks
             && track_mix.iter().all(|t| (t.volume - 1.0).abs() < 1e-6));
@@ -193,23 +210,19 @@ fn build_audio_filter_complex(
         // Per-track post filters: every track (all at unity — the mix is
         // default) runs the chain (atempo speed) into its own labeled output.
         // No amix — tracks stay separate streams.
-        if total_tracks > 0 {
-            let mut parts: Vec<String> = Vec::with_capacity(total_tracks);
-            let mut maps: Vec<String> = Vec::with_capacity(total_tracks);
-            for idx in 0..total_tracks {
-                let label = format!("a{}", idx);
-                parts.push(format!("[0:a:{}]{}[{}]", idx, post_mix_filters, label));
-                maps.push(format!("[{}]", label));
-            }
-            return AudioMux {
-                filter_complex: Some(parts.join(";")),
-                maps,
-                needs_encode: true,
-                downmix_to_stereo: false,
-            };
+        let mut parts: Vec<String> = Vec::with_capacity(total_tracks);
+        let mut maps: Vec<String> = Vec::with_capacity(total_tracks);
+        for idx in 0..total_tracks {
+            let label = format!("a{}", idx);
+            parts.push(format!("[0:a:{}]{}[{}]", idx, post_mix_filters, label));
+            maps.push(format!("[{}]", label));
         }
-        // Zero-track source with post filters: fall through — the downmix
-        // path synthesizes the silence stream the muxer needs.
+        return AudioMux {
+            filter_complex: Some(parts.join(";")),
+            maps,
+            needs_encode: true,
+            downmix_to_stereo: false,
+        };
     }
 
     // === Downmix path (default). Fold everything to one stereo AAC stream. ===
@@ -235,11 +248,10 @@ fn build_audio_filter_complex(
     let mut parts: Vec<String> = Vec::new();
 
     let mix_tag: String = if active.is_empty() {
-        // All tracks muted — synthesize silence so the muxer still has audio.
-        parts.push(format!(
-            "anullsrc=channel_layout=stereo:sample_rate=48000{}",
-            mix_output
-        ));
+        // All tracks muted — a silent track, so the output still has audio.
+        // Track 0 at zero gain rather than a generated source: it ends when
+        // the cut does.
+        parts.push(format!("[0:a:0]volume=0{}", mix_output));
         mix_output.to_string()
     } else if active.len() == 1 {
         let (idx, vol) = active[0];
@@ -292,7 +304,9 @@ fn build_audio_filter_complex(
 /// Emit the trailing audio args (codec, bitrate, downmix) consistently for a
 /// planned `AudioMux`. Bitrate is per stream when preserving multi-track.
 fn push_audio_output_args(args: &mut Vec<String>, mux: &AudioMux, bitrate_kbps: u32) {
-    if mux.needs_encode {
+    if mux.maps.is_empty() {
+        args.push("-an".into());
+    } else if mux.needs_encode {
         args.push("-c:a".into());
         args.push("aac".into());
         args.push("-b:a".into());
@@ -1216,6 +1230,7 @@ fn stream_copy_args(
 /// MP3 audio bitrate used for all audio-only exports. 192k is the conventional
 /// "small but sounds fine for music + voice" sweet spot.
 const MP3_BITRATE: &str = "192k";
+const NO_AUDIO_FOR_MP3: &str = "this clip has no audio to export";
 
 /// Export the audio of a single [in,out] slice as MP3. Always re-encodes via
 /// libmp3lame (source audio is almost always AAC, not MP3). Crops are ignored
@@ -1262,6 +1277,10 @@ pub async fn export_clip_audio(
     let effective_dur = duration / speed.unwrap_or(1.0).max(0.0001);
     let post_filters = build_audio_post_mix_filters(speed);
     let mux = build_audio_filter_complex(&mix, total_tracks, &post_filters, false);
+    if mux.maps.is_empty() {
+        diag(&app, "[export] export_clip_audio REJECTED · no audio");
+        return Err(NO_AUDIO_FOR_MP3.into());
+    }
 
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -1357,6 +1376,10 @@ pub async fn export_concat_audio(
     let post_filters = build_audio_post_mix_filters(first.speed);
     let active_mix: &[TrackGain] = first.mix.as_deref().unwrap_or(&mix);
     let mux = build_audio_filter_complex(active_mix, total_tracks, &post_filters, false);
+    if mux.maps.is_empty() {
+        diag(&app, "[export] export_concat_audio REJECTED · no audio");
+        return Err(NO_AUDIO_FOR_MP3.into());
+    }
 
     let temp_dir = std::env::temp_dir().join("clippy");
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
@@ -1513,7 +1536,7 @@ pub async fn export_concat_gif(
     for (idx, region) in regions.iter().enumerate() {
         let seg_path = temp_dir.join(format!("seg-gif-{}-{}.mp4", stamp, idx));
         let seg_str = seg_path.to_string_lossy().to_string();
-        // GIF drops audio in stage 2, so the mix is irrelevant here.
+        // A GIF has no audio: zero tracks keeps it out of the segments too.
         if let Err(e) = cut_segment(&app, &src_path, region.clone(), &seg_str, &[], 0, false).await
         {
             for s in &temp_segments {
@@ -1795,14 +1818,44 @@ mod tests {
     }
 
     #[test]
-    fn fc_all_muted_synthesizes_silence() {
-        // Volumes all 0 → no active tracks → anullsrc fallback so the muxer
-        // still has an audio stream to attach.
+    fn fc_all_muted_is_a_silent_track_that_ends() {
+        // Volumes all 0 → one silent stereo track. It must come from a
+        // source track (bounded by the cut), never from a generator like
+        // anullsrc, which has no end — that export never finished.
         let mix = vec![gain(0, 0.0), gain(1, 0.0)];
         let mux = build_audio_filter_complex(&mix, 2, "", false);
-        let fc = mux.filter_complex.expect("muted-all needs anullsrc");
-        assert!(fc.contains("anullsrc"), "graph: {fc}");
+        assert_eq!(mux.filter_complex.as_deref(), Some("[0:a:0]volume=0[aout]"));
         assert_eq!(mux.maps, vec!["[aout]"]);
+        assert!(mux.needs_encode);
+        assert!(mux.downmix_to_stereo);
+    }
+
+    #[test]
+    fn fc_all_muted_with_speed_keeps_the_silence_in_step() {
+        let mix = vec![gain(0, 0.0)];
+        let mux = build_audio_filter_complex(&mix, 1, "atempo=2.0000", false);
+        assert_eq!(
+            mux.filter_complex.as_deref(),
+            Some("[0:a:0]volume=0[m];[m]atempo=2.0000[aout]")
+        );
+    }
+
+    #[test]
+    fn fc_no_source_audio_means_no_output_audio() {
+        // Nothing to map and nothing to time silence against — with or
+        // without a speed change, preserve or not.
+        for (post, preserve) in [
+            ("", false),
+            ("atempo=2.0000", false),
+            ("atempo=2.0000", true),
+        ] {
+            let mux = build_audio_filter_complex(&[], 0, post, preserve);
+            assert!(mux.filter_complex.is_none(), "post={post:?}");
+            assert!(mux.maps.is_empty(), "post={post:?}");
+            let mut args: Vec<String> = Vec::new();
+            push_audio_output_args(&mut args, &mux, 192);
+            assert_eq!(args, ["-an"]);
+        }
     }
 
     #[test]
@@ -1877,14 +1930,11 @@ mod tests {
     #[test]
     fn fc_preserve_all_muted_still_emits_one_stream() {
         // Edge case: user muted every track. All-muted is a non-default mix,
-        // so it routes through the downmix path, which synthesizes silence —
+        // so it routes through the downmix path, which emits a silent track —
         // the muxer still gets ONE audio stream rather than none.
         let mix = vec![gain(0, 0.0), gain(1, 0.0)];
         let mux = build_audio_filter_complex(&mix, 2, "", true);
-        let fc = mux
-            .filter_complex
-            .expect("preserve + all-muted needs anullsrc");
-        assert!(fc.contains("anullsrc"), "graph: {fc}");
+        assert_eq!(mux.filter_complex.as_deref(), Some("[0:a:0]volume=0[aout]"));
         assert_eq!(mux.maps, vec!["[aout]"]);
         assert!(mux.needs_encode);
         assert!(mux.downmix_to_stereo);
@@ -1928,9 +1978,12 @@ mod tests {
             }
             assert!(
                 !mux.maps.is_empty(),
-                "AudioMux.maps must never be empty for \
+                "a source with audio must map some for \
                  mix={mix:?} total={total} post={post:?} preserve={preserve}"
             );
+            if let Some(g) = &mux.filter_complex {
+                assert!(!g.contains("anullsrc"), "unbounded source in graph: {g}");
+            }
         }
     }
 
