@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use super::{
-    allowlist_file, audio, capture, coordinator, games, load_recent_adds, persist_manual, procs,
+    audio, capture, coordinator, games, load_allowlist, load_recent_adds, persist_manual, procs,
     prune_dead_coord, save_dir_pref_file, sysinfo, track_recent_add, untrack_recent_add,
 };
 use super::{
@@ -99,11 +99,10 @@ pub fn replay_start(
 
     let mode = match capture_mode.unwrap_or(CaptureModeArg::PerWindow) {
         CaptureModeArg::PerWindow => {
-            // Refresh allowlist only for per-window mode.
+            // Pick up games installed since the last scan. (Monitor mode
+            // makes do with the list loaded at startup.)
             let mut list = state.allowlist.lock().map_err(|e| e.to_string())?;
-            *list = games::GameAllowlist::new();
-            list.extend(games::scan_launchers());
-            list.extend(games::load_manual_entries(&allowlist_file(&app)?));
+            *list = load_allowlist(&app)?;
             coordinator::CaptureMode::PerWindow
         }
         CaptureModeArg::Monitor { hmonitor } => {
@@ -207,18 +206,15 @@ pub fn replay_list_games(state: tauri::State<'_, ReplayState>) -> Vec<String> {
     }
 }
 
-/// Force a re-scan of game launcher install dirs and merge with manual
-/// entries. Returns the new entry count.
+/// Force a re-scan of game launcher install dirs, keeping the user's
+/// additions and removals. Returns the new entry count.
 #[tauri::command]
 pub fn replay_rescan_games(
     app: tauri::AppHandle,
     state: tauri::State<'_, ReplayState>,
 ) -> Result<usize, String> {
-    let manual_path = allowlist_file(&app)?;
     let mut list = state.allowlist.lock().map_err(|e| e.to_string())?;
-    *list = games::GameAllowlist::new();
-    list.extend(games::scan_launchers());
-    list.extend(games::load_manual_entries(&manual_path));
+    *list = load_allowlist(&app)?;
     Ok(list.len())
 }
 

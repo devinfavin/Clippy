@@ -1,16 +1,26 @@
 //! Game allowlist + auto-detection.
 //!
-//! Replay only captures windows whose process executable is in the allowlist.
-//! The list is seeded at session start by scanning local game launcher install
-//! directories (Steam first), and the user can add games manually.
+//! Replay only captures windows whose process executable is in the allowlist:
+//! the games found by scanning local launcher install directories (Steam
+//! first) that the user hasn't removed, plus the ones they added. The scan is
+//! redone each time the list is built; the user's additions and removals are
+//! what's saved.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Default, Clone)]
 pub struct GameAllowlist {
-    /// Lowercased path strings for case-insensitive comparison on Windows.
+    /// The games replay captures. Lowercased path strings for
+    /// case-insensitive comparison on Windows (as are the sets below).
     paths: HashSet<String>,
+    /// What the launcher scan found when the list was built.
+    scanned: HashSet<String>,
+    /// Games the user added that the scan doesn't find. Saved.
+    manual: HashSet<String>,
+    /// Scanned games the user removed. Saved, so the next scan doesn't put
+    /// them back.
+    excluded: HashSet<String>,
 }
 
 impl GameAllowlist {
@@ -18,12 +28,58 @@ impl GameAllowlist {
         Self::default()
     }
 
-    pub fn add(&mut self, exe: &Path) {
-        self.paths.insert(normalize(exe));
+    /// The list for a fresh launcher scan and what the user saved: every
+    /// scanned game they haven't removed, plus every game they added.
+    pub fn build<I: IntoIterator<Item = PathBuf>>(scanned: I, saved: SavedAllowlist) -> Self {
+        let set = |v: Vec<PathBuf>| v.iter().map(|p| normalize(p)).collect::<HashSet<_>>();
+        let scanned: HashSet<String> = scanned.into_iter().map(|p| normalize(&p)).collect();
+        let manual = set(saved.manual);
+        let excluded = set(saved.excluded);
+        let paths = scanned
+            .difference(&excluded)
+            .chain(manual.iter())
+            .cloned()
+            .collect();
+        Self {
+            paths,
+            scanned,
+            manual,
+            excluded,
+        }
     }
 
+    /// Add a game the user picked. One they'd removed is un-removed.
+    pub fn add(&mut self, exe: &Path) {
+        let key = normalize(exe);
+        self.excluded.remove(&key);
+        if !self.scanned.contains(&key) {
+            self.manual.insert(key.clone());
+        }
+        self.paths.insert(key);
+    }
+
+    /// Remove a game. A scanned one is remembered as removed; otherwise the
+    /// next scan would add it straight back.
     pub fn remove(&mut self, exe: &Path) -> bool {
-        self.paths.remove(&normalize(exe))
+        let key = normalize(exe);
+        self.manual.remove(&key);
+        if self.scanned.contains(&key) {
+            self.excluded.insert(key.clone());
+        }
+        self.paths.remove(&key)
+    }
+
+    /// What to save: the user's additions and removals, each sorted.
+    fn saved(&self) -> SavedAllowlist {
+        let sorted = |set: &HashSet<String>| {
+            let mut v: Vec<PathBuf> = set.iter().map(PathBuf::from).collect();
+            v.sort();
+            v
+        };
+        SavedAllowlist {
+            manual: sorted(&self.manual),
+            excluded: sorted(&self.excluded),
+        }
     }
 
     pub fn contains(&self, exe: &Path) -> bool {
@@ -311,34 +367,57 @@ pub fn resolve_window_exe(_hwnd_val: isize) -> Option<PathBuf> {
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct AllowlistFile {
-    /// User-added entries only. Launcher-scanned entries are recomputed every
-    /// session so they stay accurate when the user installs/uninstalls games.
+    /// Games the user added. Launcher-scanned entries are recomputed every
+    /// time the list is built, so they stay accurate when the user
+    /// installs/uninstalls games.
     manual: Vec<String>,
+    /// Scanned games the user removed. Absent in files from before removals
+    /// were remembered.
+    #[serde(default)]
+    excluded: Vec<String>,
 }
 
-pub fn load_manual_entries(file: &Path) -> Vec<PathBuf> {
+/// The saved half of the allowlist: what the user added and removed.
+#[derive(Default, Debug, PartialEq)]
+pub struct SavedAllowlist {
+    pub manual: Vec<PathBuf>,
+    pub excluded: Vec<PathBuf>,
+}
+
+/// Read the saved additions and removals. A missing or unreadable file is
+/// an empty one.
+pub fn load_saved(file: &Path) -> SavedAllowlist {
     let Ok(s) = std::fs::read_to_string(file) else {
-        return Vec::new();
+        return SavedAllowlist::default();
     };
-    let parsed: AllowlistFile = match serde_json::from_str(&s) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
+    let Ok(parsed) = serde_json::from_str::<AllowlistFile>(&s) else {
+        return SavedAllowlist::default();
     };
-    parsed.manual.into_iter().map(PathBuf::from).collect()
+    let paths = |v: Vec<String>| v.into_iter().map(PathBuf::from).collect();
+    SavedAllowlist {
+        manual: paths(parsed.manual),
+        excluded: paths(parsed.excluded),
+    }
 }
 
-pub fn save_manual_entries(file: &Path, entries: &[PathBuf]) -> std::io::Result<()> {
+/// Save the list's additions and removals. Written to a sibling temp file
+/// and renamed, so a crash mid-write leaves the previous file.
+pub fn save(file: &Path, list: &GameAllowlist) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let saved = list.saved();
+    let strings = |v: &[PathBuf]| -> Vec<String> {
+        v.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    };
     let payload = AllowlistFile {
-        manual: entries
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect(),
+        manual: strings(&saved.manual),
+        excluded: strings(&saved.excluded),
     };
     let s = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
-    std::fs::write(file, s)
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(&tmp, file)
 }
 
 #[cfg(test)]
@@ -435,6 +514,85 @@ mod tests {
         let a = normalize(Path::new(r"C:\Games\.\bar.exe"));
         let b = normalize(Path::new(r"C:\Games\bar.exe"));
         assert_eq!(a, b);
+    }
+
+    fn paths(v: &[&str]) -> Vec<PathBuf> {
+        v.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn build_is_scanned_games_the_user_kept_plus_the_ones_they_added() {
+        let g = GameAllowlist::build(
+            paths(&[r"C:\Steam\a\a.exe", r"C:\Steam\tool\tool.exe"]),
+            SavedAllowlist {
+                manual: paths(&[r"D:\Games\m.exe"]),
+                excluded: paths(&[r"C:\Steam\tool\tool.exe"]),
+            },
+        );
+        assert_eq!(g.entries(), [r"c:\steam\a\a.exe", r"d:\games\m.exe"]);
+    }
+
+    #[test]
+    fn removing_a_scanned_game_survives_a_rescan() {
+        let scan = || paths(&[r"C:\Steam\a\a.exe", r"C:\Steam\tool\tool.exe"]);
+        let mut g = GameAllowlist::build(scan(), SavedAllowlist::default());
+        assert!(g.remove(Path::new(r"C:\Steam\tool\tool.exe")));
+
+        let again = GameAllowlist::build(scan(), g.saved());
+        assert_eq!(again.entries(), [r"c:\steam\a\a.exe"]);
+
+        // Adding it back un-removes it, without making it a manual entry.
+        let mut again = again;
+        again.add(Path::new(r"C:\Steam\tool\tool.exe"));
+        assert_eq!(again.saved(), SavedAllowlist::default());
+        assert_eq!(GameAllowlist::build(scan(), again.saved()).len(), 2);
+    }
+
+    #[test]
+    fn only_the_users_additions_and_removals_are_saved() {
+        let mut g = GameAllowlist::build(paths(&[r"C:\Steam\a\a.exe"]), SavedAllowlist::default());
+        g.add(Path::new(r"D:\Games\m.exe"));
+        assert_eq!(
+            g.saved(),
+            SavedAllowlist {
+                manual: paths(&[r"d:\games\m.exe"]),
+                excluded: vec![],
+            }
+        );
+        // A removed manual game is simply gone.
+        assert!(g.remove(Path::new(r"D:\Games\m.exe")));
+        assert_eq!(g.saved(), SavedAllowlist::default());
+    }
+
+    #[test]
+    fn the_saved_file_round_trips_and_reads_the_old_format() {
+        let dir = std::env::temp_dir().join(format!("clippy-test-games-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("game_allowlist.json");
+
+        let mut g = GameAllowlist::build(
+            paths(&[r"C:\Steam\tool\tool.exe"]),
+            SavedAllowlist::default(),
+        );
+        g.add(Path::new(r"D:\Games\m.exe"));
+        g.remove(Path::new(r"C:\Steam\tool\tool.exe"));
+        save(&file, &g).unwrap();
+        assert_eq!(load_saved(&file), g.saved());
+
+        // Before removals were remembered the file had only `manual`.
+        std::fs::write(&file, r#"{ "manual": ["d:\\games\\m.exe"] }"#).unwrap();
+        assert_eq!(
+            load_saved(&file),
+            SavedAllowlist {
+                manual: paths(&[r"d:\games\m.exe"]),
+                excluded: vec![],
+            }
+        );
+        assert_eq!(
+            load_saved(&dir.join("missing.json")),
+            SavedAllowlist::default()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

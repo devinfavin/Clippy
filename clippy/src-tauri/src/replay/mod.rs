@@ -273,7 +273,7 @@ pub enum CaptureModeArg {
 
 // ---------- allowlist persistence ----------
 
-/// Path where manual game-allowlist additions are persisted.
+/// Path where the user's game-allowlist additions and removals are persisted.
 pub(super) fn allowlist_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
     let dir = app
@@ -342,26 +342,58 @@ pub(super) fn untrack_recent_add(app: &tauri::AppHandle, path: &str) {
     }
 }
 
-/// Persist only manual entries (not launcher-scanned ones — those re-derive
-/// from disk every session so they stay accurate as games install/uninstall).
+/// The allowlist for a fresh launcher scan and the user's saved additions
+/// and removals.
+pub(super) fn load_allowlist(app: &tauri::AppHandle) -> Result<games::GameAllowlist, String> {
+    Ok(games::GameAllowlist::build(
+        games::scan_launchers(),
+        games::load_saved(&allowlist_file(app)?),
+    ))
+}
+
+/// Load the allowlist once at startup, off the main thread (the launcher
+/// scan reads every Steam library, which can mean waking a disk).
+///
+/// It has to be loaded before anything edits it: the saved file is written
+/// from the in-memory list, so adding a game to a list that was never loaded
+/// would save that one game over everything saved before. The lock is held
+/// across the load, so an edit made this early waits for it.
+pub fn load_allowlist_at_startup(app: &tauri::AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        use tauri::Manager;
+        let Some(state) = app.try_state::<ReplayState>() else {
+            return;
+        };
+        let mut list = match state.allowlist.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        match load_allowlist(&app) {
+            Ok(loaded) => {
+                *list = loaded;
+                let n = list.len();
+                drop(list);
+                crate::diag(&app, format!("[startup] Game allowlist: {n} entries"));
+            }
+            Err(e) => {
+                drop(list);
+                crate::diag(&app, format!("[startup] game allowlist load FAILED: {e}"));
+            }
+        }
+    });
+}
+
+/// Save the user's additions and removals (not launcher-scanned games —
+/// those re-derive from disk so they stay accurate as games install and
+/// uninstall).
 pub(super) fn persist_manual(
     app: &tauri::AppHandle,
     state: &tauri::State<'_, ReplayState>,
 ) -> Result<(), String> {
     let path = allowlist_file(app)?;
-    let scanned: std::collections::HashSet<String> = games::scan_launchers()
-        .iter()
-        .map(|p| p.to_string_lossy().to_lowercase().replace('/', "\\"))
-        .collect();
-    let manual: Vec<std::path::PathBuf> = {
-        let list = state.allowlist.lock().map_err(|e| e.to_string())?;
-        list.entries()
-            .into_iter()
-            .filter(|s| !scanned.contains(s))
-            .map(std::path::PathBuf::from)
-            .collect()
-    };
-    games::save_manual_entries(&path, &manual).map_err(|e| format!("persist allowlist: {e}"))
+    let list = state.allowlist.lock().map_err(|e| e.to_string())?;
+    games::save(&path, &list).map_err(|e| format!("persist allowlist: {e}"))
 }
 
 // ---------- save pipeline ----------

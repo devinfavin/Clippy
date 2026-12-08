@@ -187,6 +187,7 @@ pub fn run() {
             app.manage(DiagLog::new());
             app.manage(InitialPath(Mutex::new(state::parse_initial_path())));
             app.manage(replay::ReplayState::new());
+            replay::load_allowlist_at_startup(app.handle());
             app.manage(HideOnClose(std::sync::atomic::AtomicBool::new(false)));
             app.manage(DiagVerbose(std::sync::atomic::AtomicBool::new(false)));
 
@@ -432,14 +433,6 @@ pub fn run() {
                     &log_handle,
                     format!("[startup] Media server bound on 127.0.0.1:{port}"),
                 );
-
-                if let Some(rs) = app.try_state::<replay::ReplayState>() {
-                    let allowlist = rs.allowlist.lock().map(|g| g.len()).unwrap_or(0);
-                    diag(
-                        &log_handle,
-                        format!("[startup] Game allowlist: {allowlist} entries"),
-                    );
-                }
             }
 
             Ok(())
