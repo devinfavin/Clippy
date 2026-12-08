@@ -332,55 +332,133 @@ pub(crate) fn snap_to_prior_keyframe(
     best.map(|v| v as f64)
 }
 
-/// Extract a peak-amplitude waveform from one audio track. Returns a vector
-/// of WAVEFORM_BINS f32 values in [0, 1] where each bin is the max sample
-/// magnitude over its slice of the timeline. Cached per (source, track) on
-/// disk so reopening the file is instant.
-#[tauri::command]
-pub async fn extract_waveform(
-    app: AppHandle,
-    path: String,
-    info: VideoInfo,
-    track_index: Option<u32>,
-) -> Result<Vec<f32>, String> {
-    let t0 = std::time::Instant::now();
-    let track_idx = track_index.unwrap_or(0);
-    let key = proxy_cache_key(&path)?;
-    // Track-indexed cache name. Single-track sources end up with .wave-0.f32
-    // (was .wave.f32 in v1; old caches will simply re-extract once).
-    let cache_path = proxy_dir(&app)?.join(format!("{}.wave-{}.f32", &key[..32], track_idx));
-    if cache_path.exists() {
-        if let Ok(bytes) = std::fs::read(&cache_path) {
-            if bytes.len() == WAVEFORM_BINS * 4 {
-                let mut bins = Vec::with_capacity(WAVEFORM_BINS);
-                for i in 0..WAVEFORM_BINS {
-                    let arr: [u8; 4] = bytes[i * 4..i * 4 + 4]
-                        .try_into()
-                        .map_err(|_| "bad cache slice".to_string())?;
-                    bins.push(f32::from_le_bytes(arr));
-                }
-                diag(
-                    &app,
-                    format!(
-                        "[waveform] HIT · {} track={} ({}ms)",
-                        basename(&path),
-                        track_idx,
-                        t0.elapsed().as_millis()
-                    ),
-                );
-                return Ok(bins);
-            }
+/// Sample rate the waveform is measured at. Peaks don't need more.
+const WAVEFORM_RATE: u32 = 8000;
+
+/// One track's waveform: `WAVEFORM_BINS` values in [0, 1], each the largest
+/// sample magnitude over its slice of the timeline.
+#[derive(Serialize, Clone, Debug)]
+pub struct TrackWaveform {
+    track_index: u32,
+    bins: Vec<f32>,
+}
+
+/// Turns interleaved s16le PCM, as it streams in, into peaks per bin for
+/// each channel, without holding the PCM: an hour of one 8 kHz channel is
+/// 57 MB.
+struct Peaks {
+    channels: usize,
+    /// Bins per frame: `WAVEFORM_BINS` over the frames a full-length track has.
+    scale: f64,
+    bins: Vec<Vec<f32>>,
+    /// The start of a frame whose rest hasn't arrived yet.
+    pending: Vec<u8>,
+    frames_seen: u64,
+}
+
+impl Peaks {
+    fn new(channels: usize, duration_secs: f64) -> Self {
+        let total_frames = (duration_secs * WAVEFORM_RATE as f64).max(1.0);
+        Self {
+            channels,
+            scale: WAVEFORM_BINS as f64 / total_frames,
+            bins: vec![vec![0.0; WAVEFORM_BINS]; channels],
+            pending: Vec::new(),
+            frames_seen: 0,
         }
     }
 
-    if info.audio_tracks.is_empty()
-        || (track_idx as usize) >= info.audio_tracks.len()
-        || info.duration_secs <= 0.0
-    {
-        return Ok(vec![0.0; WAVEFORM_BINS]);
+    /// Bytes as they arrive. A chunk can end anywhere, mid-sample included.
+    fn push(&mut self, mut bytes: &[u8]) {
+        let frame_len = self.channels * 2;
+        if !self.pending.is_empty() {
+            let need = frame_len - self.pending.len();
+            let take = need.min(bytes.len());
+            self.pending.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.pending.len() < frame_len {
+                return;
+            }
+            let frame = std::mem::take(&mut self.pending);
+            self.frame(&frame);
+        }
+        let mut frames = bytes.chunks_exact(frame_len);
+        for frame in &mut frames {
+            self.frame(frame);
+        }
+        self.pending.extend_from_slice(frames.remainder());
     }
 
-    // Stream raw mono 8kHz s16le PCM from ffmpeg's stdout for the target track.
+    fn frame(&mut self, frame: &[u8]) {
+        // Audio running past the container's duration lands in the last bin.
+        let bin = ((self.frames_seen as f64 * self.scale) as usize).min(WAVEFORM_BINS - 1);
+        for (ch, sample) in frame.chunks_exact(2).enumerate() {
+            let amp = i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() as f32 / 32768.0;
+            let slot = &mut self.bins[ch][bin];
+            if amp > *slot {
+                *slot = amp;
+            }
+        }
+        self.frames_seen += 1;
+    }
+
+    fn seconds(&self) -> f64 {
+        self.frames_seen as f64 / WAVEFORM_RATE as f64
+    }
+}
+
+/// ffmpeg arguments that decode `tracks` in one read of the file and write
+/// them to stdout as s16le PCM, one channel per track in the order given.
+///
+/// One pass, however many tracks: each track used to get its own ffmpeg,
+/// and each of those read the whole file, alongside the track extraction
+/// and the keyframe probe doing the same.
+///
+/// Every track is padded with silence and the output cut at the file's
+/// duration: merging otherwise stops at the shortest track, and a track
+/// that ends early would truncate all the others.
+fn waveform_args(path: &str, tracks: &[u32], duration_secs: f64) -> Vec<String> {
+    let mut graph = String::new();
+    for (ch, track) in tracks.iter().enumerate() {
+        graph.push_str(&format!(
+            "[0:a:{track}]aresample={WAVEFORM_RATE},\
+             aformat=sample_fmts=s16:channel_layouts=mono,apad[w{ch}];"
+        ));
+    }
+    for ch in 0..tracks.len() {
+        graph.push_str(&format!("[w{ch}]"));
+    }
+    graph.push_str(&format!("amerge=inputs={}[out]", tracks.len()));
+    [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        path,
+        "-filter_complex",
+        &graph,
+        "-map",
+        "[out]",
+        "-vn",
+        "-t",
+        &format!("{duration_secs:.3}"),
+        "-f",
+        "s16le",
+        "-",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Decode `tracks` and return each one's bins, in the order given.
+async fn decode_peaks(
+    app: &AppHandle,
+    path: &str,
+    tracks: &[u32],
+    duration_secs: f64,
+) -> Result<(Vec<Vec<f32>>, f64), String> {
     // `set_raw_out` is essential: the shell plugin's default line mode splits
     // stdout at every 0x0A/0x0D byte, which in binary PCM means ~128-byte
     // chunks pushed one at a time through a capacity-1 channel — close to a
@@ -388,77 +466,17 @@ pub async fn extract_waveform(
     let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
     let (mut rx, child) = sidecar
         .set_raw_out(true)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &path,
-            "-map",
-            &format!("0:a:{}?", track_idx),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "8000",
-            "-f",
-            "s16le",
-            "-",
-        ])
+        .args(waveform_args(path, tracks, duration_secs))
         .spawn()
         .map_err(|e| e.to_string())?;
-    // A full decode of the track: stopped if another file is opened.
-    let job = crate::ffmpeg::track(crate::ffmpeg::JobKind::Source(path.clone()), child);
+    // A full decode of the tracks: stopped if another file is opened.
+    let job = crate::ffmpeg::track(crate::ffmpeg::JobKind::Source(path.to_string()), child);
 
-    // Stream-compute peaks per bin without buffering all PCM. A 60-min source
-    // at 8 kHz mono s16 would otherwise hold ~57 MB in RAM.
-    let total_expected_samples = (info.duration_secs * 8000.0).max(1.0);
-    let mut bins = vec![0.0f32; WAVEFORM_BINS];
-    let mut leftover: Option<u8> = None;
-    let mut samples_seen: u64 = 0;
-    let mut current_bin: usize = 0;
-    let mut current_max: f32 = 0.0;
+    let mut peaks = Peaks::new(tracks.len(), duration_secs);
     let mut stderr_buf = String::new();
-
     while let Some(event) = rx.recv().await {
         match event {
-            CommandEvent::Stdout(bytes) => {
-                let len = bytes.len();
-                let mut idx = 0;
-                while idx < len {
-                    let (lo, hi) = if let Some(prev) = leftover.take() {
-                        let h = bytes[idx];
-                        idx += 1;
-                        (prev, h)
-                    } else if idx + 1 >= len {
-                        leftover = Some(bytes[idx]);
-                        break;
-                    } else {
-                        let l = bytes[idx];
-                        let h = bytes[idx + 1];
-                        idx += 2;
-                        (l, h)
-                    };
-                    let sample = i16::from_le_bytes([lo, hi]);
-                    let amp = (sample.unsigned_abs() as f32) / 32768.0;
-                    let bin_idx = (((samples_seen as f64) * (WAVEFORM_BINS as f64))
-                        / total_expected_samples)
-                        .floor() as usize;
-                    let bin_idx = bin_idx.min(WAVEFORM_BINS - 1);
-                    if bin_idx != current_bin {
-                        if current_max > bins[current_bin] {
-                            bins[current_bin] = current_max;
-                        }
-                        current_bin = bin_idx;
-                        current_max = 0.0;
-                    }
-                    if amp > current_max {
-                        current_max = amp;
-                    }
-                    samples_seen += 1;
-                }
-            }
+            CommandEvent::Stdout(bytes) => peaks.push(&bytes),
             CommandEvent::Stderr(bytes) => {
                 stderr_buf.push_str(&String::from_utf8_lossy(&bytes));
             }
@@ -481,27 +499,226 @@ pub async fn extract_waveform(
         // Half a waveform must not be cached as the whole one.
         return Err(crate::ffmpeg::CANCELLED.into());
     }
-    // Flush the final in-progress bin.
-    if current_max > bins[current_bin] {
-        bins[current_bin] = current_max;
+    let seconds = peaks.seconds();
+    Ok((peaks.bins, seconds))
+}
+
+fn read_waveform_cache(path: &std::path::Path) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(path).ok()?;
+    (bytes.len() == WAVEFORM_BINS * 4).then(|| {
+        bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    })
+}
+
+fn write_waveform_cache(path: &std::path::Path, bins: &[f32]) {
+    let buf: Vec<u8> = bins.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let _ = std::fs::write(path, buf);
+}
+
+/// The peak-amplitude waveform of every audio track, for the timeline.
+/// Cached per (source, track) on disk, so reopening the file is instant;
+/// the tracks not cached yet are all decoded in a single pass.
+#[tauri::command]
+pub async fn extract_waveforms(
+    app: AppHandle,
+    path: String,
+    info: VideoInfo,
+) -> Result<Vec<TrackWaveform>, String> {
+    let t0 = std::time::Instant::now();
+    if info.audio_tracks.is_empty() {
+        // Nothing to draw, which the timeline shows as a flat first track.
+        return Ok(vec![TrackWaveform {
+            track_index: 0,
+            bins: vec![0.0; WAVEFORM_BINS],
+        }]);
+    }
+    let key = proxy_cache_key(&path)?;
+    let dir = proxy_dir(&app)?;
+    let cache_path = |track: u32| dir.join(format!("{}.wave-{}.f32", &key[..32], track));
+
+    let mut out: Vec<TrackWaveform> = Vec::new();
+    let mut missing: Vec<u32> = Vec::new();
+    for track in info.audio_tracks.iter().map(|t| t.index as u32) {
+        match read_waveform_cache(&cache_path(track)) {
+            Some(bins) => out.push(TrackWaveform {
+                track_index: track,
+                bins,
+            }),
+            None => missing.push(track),
+        }
+    }
+    if missing.is_empty() {
+        diag(
+            &app,
+            format!(
+                "[waveform] HIT · {} {} tracks ({}ms)",
+                basename(&path),
+                out.len(),
+                t0.elapsed().as_millis()
+            ),
+        );
+        return Ok(out);
+    }
+    if info.duration_secs <= 0.0 {
+        out.extend(missing.iter().map(|&track| TrackWaveform {
+            track_index: track,
+            bins: vec![0.0; WAVEFORM_BINS],
+        }));
+        out.sort_by_key(|w| w.track_index);
+        return Ok(out);
     }
 
-    // Cache
-    let mut buf = Vec::with_capacity(WAVEFORM_BINS * 4);
-    for &v in &bins {
-        buf.extend_from_slice(&v.to_le_bytes());
+    let hit = out.len();
+    let mut done = |track: u32, bins: Vec<f32>| {
+        write_waveform_cache(&cache_path(track), &bins);
+        out.push(TrackWaveform {
+            track_index: track,
+            bins,
+        });
+    };
+    match decode_peaks(&app, &path, &missing, info.duration_secs).await {
+        Ok((all, seconds)) => {
+            for (&track, bins) in missing.iter().zip(all) {
+                done(track, bins);
+            }
+            diag(
+                &app,
+                format!(
+                    "[waveform] MISS · {} {} hit / {} decoded in one pass ({}ms, {:.1}s of audio)",
+                    basename(&path),
+                    hit,
+                    missing.len(),
+                    t0.elapsed().as_millis(),
+                    seconds
+                ),
+            );
+        }
+        Err(e) if crate::ffmpeg::is_cancelled(&e) || missing.len() == 1 => return Err(e),
+        Err(e) => {
+            // One track that won't decode fails the whole pass. Take them
+            // one at a time, in turn, so the others still get a waveform.
+            diag(
+                &app,
+                format!(
+                    "[waveform] one-pass FAILED · {} — falling back per-track. {}",
+                    basename(&path),
+                    crate::helpers::trunc(&e, 200)
+                ),
+            );
+            for &track in &missing {
+                match decode_peaks(&app, &path, &[track], info.duration_secs).await {
+                    Ok((mut one, _)) => done(track, one.remove(0)),
+                    Err(e) if crate::ffmpeg::is_cancelled(&e) => return Err(e),
+                    Err(e) => diag(
+                        &app,
+                        format!(
+                            "[waveform] track={} FAILED · {} {}",
+                            track,
+                            basename(&path),
+                            crate::helpers::trunc(&e, 200)
+                        ),
+                    ),
+                }
+            }
+        }
     }
-    let _ = std::fs::write(&cache_path, &buf);
+    out.sort_by_key(|w| w.track_index);
+    Ok(out)
+}
 
-    diag(
-        &app,
-        format!(
-            "[waveform] MISS · {} track={} ({}ms, {:.1}s of audio)",
-            basename(&path),
-            track_idx,
-            t0.elapsed().as_millis(),
-            samples_seen as f64 / 8000.0
-        ),
-    );
-    Ok(bins)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn peaks_keep_each_track_in_its_own_channel() {
+        // Two tracks, one second long: the first loud at the start, the
+        // second loud at the end.
+        let frames = WAVEFORM_RATE as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            samples.push(if i < frames / 2 { 16384 } else { 0 });
+            samples.push(if i < frames / 2 { 0 } else { -32768 });
+        }
+        let mut peaks = Peaks::new(2, 1.0);
+        peaks.push(&pcm(&samples));
+        assert_eq!(peaks.seconds(), 1.0);
+        let (a, b) = (&peaks.bins[0], &peaks.bins[1]);
+        assert_eq!(a[0], 0.5);
+        assert_eq!(a[WAVEFORM_BINS - 1], 0.0);
+        assert_eq!(b[0], 0.0);
+        assert_eq!(b[WAVEFORM_BINS - 1], 1.0);
+    }
+
+    #[test]
+    fn peaks_do_not_depend_on_where_the_chunks_split() {
+        let samples: Vec<i16> = (0..9000).map(|i| ((i * 37) % 2000 - 1000) as i16).collect();
+        let bytes = pcm(&samples);
+        let mut whole = Peaks::new(3, 0.25);
+        whole.push(&bytes);
+        // 7 bytes at a time: every chunk ends mid-sample or mid-frame.
+        let mut pieces = Peaks::new(3, 0.25);
+        for chunk in bytes.chunks(7) {
+            pieces.push(chunk);
+        }
+        // One byte at a time, too.
+        let mut bytewise = Peaks::new(3, 0.25);
+        for b in &bytes {
+            bytewise.push(std::slice::from_ref(b));
+        }
+        assert_eq!(whole.frames_seen, 3000);
+        assert_eq!(pieces.frames_seen, 3000);
+        assert_eq!(pieces.bins, whole.bins);
+        assert_eq!(bytewise.bins, whole.bins);
+    }
+
+    #[test]
+    fn audio_past_the_duration_lands_in_the_last_bin() {
+        let mut peaks = Peaks::new(1, 0.5);
+        peaks.push(&pcm(&vec![100; WAVEFORM_RATE as usize]));
+        assert!(peaks.bins[0][WAVEFORM_BINS - 1] > 0.0);
+    }
+
+    #[test]
+    fn all_tracks_are_read_in_one_pass() {
+        let args = waveform_args("in.mkv", &[0, 2, 3], 61.5);
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 1);
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        for track in [0, 2, 3] {
+            assert!(graph.contains(&format!("[0:a:{track}]")), "{graph}");
+        }
+        assert!(!graph.contains("[0:a:1]"));
+        // Channels follow the order asked for, not the track numbers.
+        assert!(
+            graph.ends_with("[w0][w1][w2]amerge=inputs=3[out]"),
+            "{graph}"
+        );
+        // A short track is padded, and the padding is bounded.
+        assert_eq!(graph.matches("apad").count(), 3);
+        let t = args.iter().position(|a| a == "-t").unwrap();
+        assert_eq!(args[t + 1], "61.500");
+    }
+
+    #[test]
+    fn a_cached_waveform_reads_back_as_written() {
+        let dir = std::env::temp_dir().join(format!("clippy-wave-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.wave-0.f32");
+        let bins: Vec<f32> = (0..WAVEFORM_BINS)
+            .map(|i| i as f32 / WAVEFORM_BINS as f32)
+            .collect();
+        write_waveform_cache(&path, &bins);
+        assert_eq!(read_waveform_cache(&path), Some(bins));
+        // A file of the wrong size is not a waveform.
+        std::fs::write(&path, [0u8; 12]).unwrap();
+        assert_eq!(read_waveform_cache(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

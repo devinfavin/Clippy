@@ -449,7 +449,7 @@ pub fn run() {
             export::export_clip_audio,
             export::export_concat_audio,
             media_server::register_file_url,
-            probe::extract_waveform,
+            probe::extract_waveforms,
             probe::probe_keyframes,
             storage::file_size,
             storage::reveal_in_folder,

@@ -18,7 +18,7 @@ pub async fn copy_frame_to_clipboard(
     }
     let sidecar = app.shell().sidecar("ffmpeg").map_err(|e| e.to_string())?;
     // Raw stdout: line mode would split the RGBA frame at every 0x0A/0x0D
-    // byte (see extract_waveform).
+    // byte (see probe::decode_peaks).
     let (mut rx, _child) = sidecar
         .set_raw_out(true)
         .args([

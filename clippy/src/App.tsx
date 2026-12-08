@@ -392,31 +392,22 @@ function Editor() {
       }
       setProjectLoadedFor(selected);
 
-      // Kick off waveform extraction per audio track in parallel. Doesn't block
-      // ready state; bins arrive over time and the canvas redraws as they land.
+      // Kick off waveform extraction. Doesn't block the ready state: the
+      // canvas redraws when the bins land. One call for every track, which
+      // the backend decodes in a single read of the file.
       const waveId = ++waveformIdRef.current;
-      const tracksForWave = probed.audio_tracks.length > 0
-        ? probed.audio_tracks.map((t) => t.index)
-        : [0];
-      for (const idx of tracksForWave) {
-        invoke<number[]>("extract_waveform", {
-          path: selected,
-          info: probed,
-          trackIndex: idx,
+      invoke<Array<{ track_index: number; bins: number[] }>>("extract_waveforms", {
+        path: selected,
+        info: probed,
+      })
+        .then((tracks) => {
+          if (waveId !== waveformIdRef.current) return;
+          setWaveforms(new Map(tracks.map((t) => [t.track_index, new Float32Array(t.bins)])));
         })
-          .then((bins) => {
-            if (waveId !== waveformIdRef.current) return;
-            setWaveforms((prev) => {
-              const next = new Map(prev);
-              next.set(idx, new Float32Array(bins));
-              return next;
-            });
-          })
-          .catch((err) => {
-            if (waveId !== waveformIdRef.current) return;
-            logErr(`waveform extract track ${idx}`, err);
-          });
-      }
+        .catch((err) => {
+          if (waveId !== waveformIdRef.current) return;
+          logErr("waveform extract", err);
+        });
 
       // Probe keyframes in parallel — non-blocking, draws ticks when ready.
       invoke<number[]>("probe_keyframes", { path: selected })
