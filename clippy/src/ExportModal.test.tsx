@@ -10,7 +10,6 @@ import {
   type ExportMode,
   type GifResolution,
   type SizeLimit,
-  type TrackMix,
 } from "./types";
 
 // State-machine coverage for the export modal. Doesn't mock the backend — the
@@ -31,8 +30,7 @@ type HarnessOverrides = Partial<{
 }>;
 
 function Harness(props: {
-  clips: Array<{ inSecs: number; outSecs: number; crop?: Crop; speed?: number; mix?: TrackMix }>;
-  trackMix?: TrackMix;
+  clips: Array<{ inSecs: number; outSecs: number; crop?: Crop; speed?: number }>;
   init?: HarnessOverrides;
   onCancel?: () => void;
   onConfirm?: () => void;
@@ -49,8 +47,6 @@ function Harness(props: {
   return (
     <ExportModal
       clips={props.clips}
-      trackMix={props.trackMix ?? {}}
-      totalTracks={2}
       mode={mode}
       setMode={setMode}
       size={size}
@@ -169,45 +165,18 @@ describe("ExportModal", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
-  // Single-pass stitched exports (size-targeted MP4, MP3) take one speed and
-  // one audio mix for all regions; the button says so before the export runs.
-  const twoClips = [
-    { inSecs: 0, outSecs: 5 },
-    { inSecs: 10, outSecs: 15 },
-  ];
-
-  it("blocks a size-targeted stitch whose regions have different audio mixes", () => {
-    render(
-      <Harness
-        clips={[{ ...twoClips[0], mix: { 0: { volume: 0.5, muted: false } } }, twoClips[1]]}
-        init={{ mode: "stitched", size: SIZE_PRESETS.find((p) => p.kind === "mb")! }}
-      />
-    );
-    expect(confirmButton()).toBeDisabled();
-    expect(screen.getByText(/same audio mix in every region/)).toBeInTheDocument();
-  });
-
-  it("blocks an MP3 stitch whose regions have different speeds", () => {
-    render(
-      <Harness
-        clips={[{ ...twoClips[0], speed: 2 }, twoClips[1]]}
-        init={{ mode: "stitched", format: "mp3" }}
-      />
-    );
-    expect(confirmButton()).toBeDisabled();
-    expect(screen.getByText(/same speed in every region/)).toBeInTheDocument();
-  });
-
-  it("lets a plain stitch mix speeds and audio mixes per region", () => {
-    render(
-      <Harness
-        clips={[
-          { ...twoClips[0], speed: 2, mix: { 0: { volume: 0.5, muted: false } } },
-          twoClips[1],
-        ]}
-        init={{ mode: "stitched" }}
-      />
-    );
+  // Every stitched format cuts region by region, so speed may differ from
+  // one region to the next — size-targeted and MP3 included.
+  it("lets a size-targeted or MP3 stitch have regions at different speeds", () => {
+    const clips = [
+      { inSecs: 0, outSecs: 5, speed: 2 },
+      { inSecs: 10, outSecs: 15 },
+    ];
+    const sized = SIZE_PRESETS.find((p) => p.kind === "mb")!;
+    const { unmount } = render(<Harness clips={clips} init={{ mode: "stitched", size: sized }} />);
+    expect(confirmButton()).not.toBeDisabled();
+    unmount();
+    render(<Harness clips={clips} init={{ mode: "stitched", format: "mp3" }} />);
     expect(confirmButton()).not.toBeDisabled();
   });
 });

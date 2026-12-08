@@ -1226,7 +1226,7 @@ function Editor() {
 
     if (isStitched) {
       // The dialog blocks on the same rules; quick export gets here without it.
-      const block = stitchBlock(clips, { format: exportFormat, sized, trackMix, totalTracks });
+      const block = stitchBlock(clips, exportFormat);
       if (block) {
         setNotice(STITCH_BLOCK_MESSAGE[block]);
         return;
@@ -2448,8 +2448,6 @@ function Editor() {
           sourceWidth={info?.width ?? 0}
           sourceHeight={info?.height ?? 0}
           sourceBitrateBps={info?.bit_rate_bps ?? null}
-          trackMix={trackMix}
-          totalTracks={info?.audio_tracks.length ?? 0}
           onCancel={() => setExportOpen(false)}
           onConfirm={() => void runExport(false)}
         />

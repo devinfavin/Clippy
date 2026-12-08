@@ -4,48 +4,24 @@ import type { TrackMix } from "./types";
 
 const quiet: TrackMix = { 0: { volume: 0.5, muted: false } };
 const muted1: TrackMix = { 1: { volume: 1, muted: true } };
-const plain = { format: "mp4" as const, sized: false, trackMix: {}, totalTracks: 2 };
-const sized = { ...plain, sized: true };
-const mp3 = { ...plain, format: "mp3" as const };
-const gif = { ...plain, format: "gif" as const };
-
 describe("stitchBlock", () => {
-  it("lets matching regions through in every format", () => {
-    const clips = [{ speed: 2 }, { speed: 2 }];
-    for (const o of [plain, sized, mp3, gif]) expect(stitchBlock(clips, o)).toBeNull();
-    expect(stitchBlock([{ speed: 2 }], sized)).toBeNull();
-  });
+  const crop = { x: 0, y: 0, w: 100, h: 100 };
 
   it("needs one crop for anything with video", () => {
-    const clips = [{ crop: { x: 0, y: 0, w: 100, h: 100 } }, {}];
-    expect(stitchBlock(clips, plain)).toBe("crop");
-    expect(stitchBlock(clips, gif)).toBe("crop");
-    expect(stitchBlock(clips, mp3)).toBeNull();
+    const clips = [{ crop }, {}];
+    expect(stitchBlock(clips, "mp4")).toBe("crop");
+    expect(stitchBlock(clips, "gif")).toBe("crop");
+    expect(stitchBlock(clips, "mp3")).toBeNull();
+    expect(stitchBlock([{ crop }, { crop: { ...crop } }], "mp4")).toBeNull();
+    expect(stitchBlock([{ crop }], "mp4")).toBeNull();
   });
 
-  it("needs one speed only where the export is a single pass", () => {
-    const clips = [{ speed: 2 }, {}];
-    expect(stitchBlock(clips, sized)).toBe("speed");
-    expect(stitchBlock(clips, mp3)).toBe("speed");
-    expect(stitchBlock(clips, plain)).toBeNull();
-    expect(stitchBlock(clips, gif)).toBeNull();
-  });
-
-  it("needs one audio mix where the export is a single pass", () => {
-    const clips = [{ mix: quiet }, {}];
-    expect(stitchBlock(clips, sized)).toBe("mix");
-    expect(stitchBlock(clips, mp3)).toBe("mix");
-    expect(stitchBlock(clips, plain)).toBeNull();
-  });
-
-  it("compares what is heard, not how it is stored", () => {
-    // An override equal to the clip-wide mix is no difference...
-    expect(stitchBlock([{ mix: quiet }, {}], { ...sized, trackMix: quiet })).toBeNull();
-    // ...and an override back to defaults over a non-default clip mix is one.
-    expect(stitchBlock([{ mix: {} }, {}], { ...sized, trackMix: quiet })).toBe("mix");
-    // Muted and volume 0 sound the same.
-    const zero: TrackMix = { 1: { volume: 0, muted: false } };
-    expect(stitchBlock([{ mix: muted1 }, { mix: zero }], sized)).toBeNull();
+  it("lets speed and audio mix differ from region to region", () => {
+    // Each region is cut on its own, so nothing has to match but the frame.
+    const clips = [{ speed: 2, mix: quiet }, { mix: muted1 }, {}];
+    for (const format of ["mp4", "mp3", "gif"] as const) {
+      expect(stitchBlock(clips, format)).toBeNull();
+    }
   });
 });
 

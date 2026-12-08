@@ -167,6 +167,22 @@ impl Cascade {
         }
     }
 
+    /// A walk over just `enc` — for a job that has already decided.
+    pub(crate) fn only(enc: &'static str) -> Cascade {
+        Cascade::over(vec![enc])
+    }
+
+    /// Whether the encoder `next` last returned is the end of the chain.
+    pub(crate) fn on_last(&self) -> bool {
+        self.at >= self.chain.len()
+    }
+
+    /// The encoder ran fine but its output won't do for this job (too big
+    /// for a size target). Move on without holding it against the encoder.
+    pub(crate) fn rejected(&mut self, why: String) {
+        self.last_err = Some(why);
+    }
+
     /// The next encoder to try; `None` once the job should give up.
     pub(crate) fn next(&mut self) -> Option<&'static str> {
         if self.stopped {
@@ -423,6 +439,18 @@ mod tests {
         assert_eq!(c.next(), None);
         // Nothing was settled: `succeeded` is the only thing that records.
         assert_eq!(c.into_error(), "Error while filtering");
+    }
+
+    #[test]
+    fn a_rejected_result_moves_on_without_blaming_the_encoder() {
+        let mut c = Cascade::over(vec!["h264_amf", "libx264"]);
+        assert_eq!(c.next(), Some("h264_amf"));
+        assert!(!c.on_last());
+        c.rejected("over the size target".into());
+        assert_eq!(c.next(), Some("libx264"));
+        assert!(c.on_last(), "software is the last resort");
+        assert!(c.failed.is_empty(), "amf did nothing wrong");
+        assert!(Cascade::only("libx264").chain == ["libx264"]);
     }
 
     #[test]

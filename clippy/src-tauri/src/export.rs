@@ -510,6 +510,19 @@ async fn run_ffmpeg_with_progress(
     duration_secs: f64,
     event_name: &str,
 ) -> Result<(), String> {
+    run_sized_with_progress(app, args, duration_secs, event_name, None).await
+}
+
+/// [`run_ffmpeg_with_progress`] for a size-targeted export: with `max_bytes`,
+/// an output bigger than that is discarded and the run fails with
+/// [`OVER_TARGET`].
+async fn run_sized_with_progress(
+    app: &AppHandle,
+    args: Vec<String>,
+    duration_secs: f64,
+    event_name: &str,
+    max_bytes: Option<u64>,
+) -> Result<(), String> {
     let app_emit = app.clone();
     let event_name = event_name.to_string();
     run_to_output(
@@ -517,6 +530,7 @@ async fn run_ffmpeg_with_progress(
         "export",
         args,
         duration_secs,
+        max_bytes,
         move |progress, elapsed| {
             let _ = app_emit.emit(
                 &event_name,
@@ -530,11 +544,29 @@ async fn run_ffmpeg_with_progress(
     .await
 }
 
+/// The error of a size-targeted run whose output came out over the target.
+/// The bitrate asked for is only a request: on busy footage the GPU
+/// encoders overshoot it (h264_amf gave 10.8 Mbps for 2.6 on a 1080p60
+/// fractal zoom; libx264 held 2.6). So the size is checked, and an
+/// oversized result is redone with the next encoder — software, in the
+/// end, which does hold the rate.
+const OVER_TARGET: &str = "over the size target";
+
+fn is_over_target(err: &str) -> bool {
+    err.starts_with(OVER_TARGET)
+}
+
+/// The byte ceiling of a size target.
+fn target_bytes(target_size_mb: f64) -> u64 {
+    (target_size_mb * 1024.0 * 1024.0) as u64
+}
+
 async fn run_to_output(
     app: &AppHandle,
     label: &str,
     mut args: Vec<String>,
     duration_secs: f64,
+    max_bytes: Option<u64>,
     on_progress: impl FnMut(f64, f64) + Send,
 ) -> Result<(), String> {
     let Some(dest) = args.pop() else {
@@ -551,6 +583,22 @@ async fn run_to_output(
         on_progress,
     )
     .await?;
+    if let Some(max) = max_bytes {
+        let size = std::fs::metadata(&out.partial)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if size > max {
+            diag(
+                app,
+                format!(
+                    "[{label}] {OVER_TARGET} · {:.2} MB against {:.2} MB",
+                    size as f64 / 1_048_576.0,
+                    max as f64 / 1_048_576.0
+                ),
+            );
+            return Err(format!("{OVER_TARGET}: {size} bytes, limit {max}"));
+        }
+    }
     out.commit()
 }
 
@@ -659,10 +707,23 @@ pub async fn export_clip_sized(
             "-1".into(),
             output_path.clone(),
         ]);
-        match run_ffmpeg_with_progress(&app, args, effective_dur, "export:progress").await {
+        // The last encoder's result is kept whatever its size: there is
+        // nothing left to redo it with.
+        let max_bytes = (!cascade.on_last()).then(|| target_bytes(target_size_mb));
+        match run_sized_with_progress(&app, args, effective_dur, "export:progress", max_bytes).await
+        {
             Ok(()) => {
                 cascade.succeeded(&app, enc);
                 return Ok(());
+            }
+            Err(e) if is_over_target(&e) => {
+                diag(
+                    &app,
+                    format!(
+                        "[export] {enc} overshot the size target — redoing with the next encoder"
+                    ),
+                );
+                cascade.rejected(e);
             }
             Err(e) => {
                 eprintln!("[clippy] sized export {} failed: {}", enc, e);
@@ -673,8 +734,15 @@ pub async fn export_clip_sized(
     Err(cascade.into_error())
 }
 
-/// Re-encode a stitched concat of N regions from src_path to fit within
-/// target_size_mb. Same encoder cascade as export_clip_sized.
+/// Stitch N regions into one file that fits within target_size_mb. Same
+/// two stages as [`export_concat`], with every region re-encoded at the
+/// bitrate the size allows.
+///
+/// This used to be one pass over the source through the concat demuxer's
+/// `inpoint`/`outpoint`, which on H.264 starts each region at the keyframe
+/// before its in-point: two 1 s regions came out 2.6 s long. Cutting each
+/// region on its own is frame-accurate, and lets regions differ in speed
+/// and audio mix.
 #[tauri::command]
 pub async fn export_concat_sized(
     app: AppHandle,
@@ -700,119 +768,56 @@ pub async fn export_concat_sized(
             track_mix.as_ref().map(|v| v.len()).unwrap_or(0),
         ),
     );
-    if regions.is_empty() {
-        diag(&app, "[export] export_concat_sized REJECTED · no regions");
-        return Err("no regions to concat".into());
-    }
-    let preserve_multi_track = preserve_multi_track.unwrap_or(false);
     let mix = track_mix.unwrap_or_default();
     let total_tracks = total_audio_tracks.unwrap_or(1) as usize;
-    // Sized export is single-pass concat-demuxer + encoder, so per-region
-    // filters aren't supported. Frontend should gate this, but verify.
-    let first = regions[0].clone();
-    for (i, r) in regions.iter().enumerate().skip(1) {
-        if r.crop != first.crop || r.speed != first.speed || r.mix != first.mix {
+    let preserve_multi_track = stitched_preserve(
+        &regions,
+        &mix,
+        total_tracks,
+        preserve_multi_track.unwrap_or(false),
+    );
+    let total_duration: f64 = regions.iter().map(|r| r.effective_duration()).sum();
+    // Every region's audio is encoded at the budgeted rate; with tracks
+    // preserved that is one stream per source track.
+    let audio_streams = match total_tracks {
+        0 => 0,
+        n if preserve_multi_track => n,
+        _ => 1,
+    };
+    let video_bps = target_video_bitrate_bps(
+        target_size_mb,
+        total_duration,
+        SIZED_AUDIO_BPS * audio_streams as u64,
+    );
+    let mut plan = CutPlan {
+        src_path: &src_path,
+        track_mix: &mix,
+        total_audio_tracks: total_tracks,
+        preserve_multi_track,
+        uniform: Uniform {
+            video_reencode: true,
+            audio_encode: true,
+        },
+        quality: Quality::Sized {
+            video_kbps: video_bps / 1000,
+        },
+        encoder: None,
+    };
+    // First with whatever encoder the cascade picks; if that comes out over
+    // the target (see OVER_TARGET), once more in software, which holds the
+    // rate — and whose result is kept whatever its size.
+    let max_bytes = Some(target_bytes(target_size_mb));
+    match stitch(&app, &plan, &regions, &output_path, max_bytes).await {
+        Err(e) if is_over_target(&e) => {
             diag(
                 &app,
-                format!(
-                    "[export] export_concat_sized REJECTED · region {} differs in crop/speed/mix from region 1",
-                    i + 1
-                ),
+                "[export] stitched export overshot the size target — redoing in software",
             );
-            return Err(format!(
-                "size-targeted stitched export needs uniform crop, speed, and audio mix across regions (region {} differs)",
-                i + 1
-            ));
+            plan.encoder = Some("libx264");
+            stitch(&app, &plan, &regions, &output_path, None).await
         }
+        other => other,
     }
-    let total_duration: f64 = regions.iter().map(|r| r.effective_duration()).sum();
-    if total_duration < 0.05 {
-        return Err("total duration too short".into());
-    }
-    let vf = build_video_filter(first.crop, first.speed);
-    let post_filters = build_audio_post_mix_filters(first.speed);
-    // Per-region mix wins; falls back to function-level mix.
-    let active_mix: &[TrackGain] = first.mix.as_deref().unwrap_or(&mix);
-    // Always encoded at the budgeted rate — see export_clip_sized.
-    let mux = build_audio_filter_complex(
-        active_mix,
-        total_tracks,
-        &post_filters,
-        preserve_multi_track,
-    )
-    .encoded();
-    let audio_bps = SIZED_AUDIO_BPS * mux.stream_count(total_tracks) as u64;
-    let video_bps = target_video_bitrate_bps(target_size_mb, total_duration, audio_bps);
-    let video_kbps = video_bps / 1000;
-
-    // Write a concat list (forward slashes + escaped quotes for ffmpeg).
-    let temp_dir = std::env::temp_dir().join("clippy");
-    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut temps = TempFiles::default();
-    let list_str = temps.add(temp_dir.join(format!("concat-sized-{}.txt", stamp)));
-    let escaped = escape_concat_path(&src_path)?;
-    let mut content = String::new();
-    for r in &regions {
-        content.push_str(&format!("file '{}'\n", escaped));
-        content.push_str(&format!("inpoint {:.6}\n", r.in_secs));
-        content.push_str(&format!("outpoint {:.6}\n", r.out_secs));
-    }
-    std::fs::write(&list_str, &content).map_err(|e| e.to_string())?;
-
-    let mut cascade = Cascade::start(&app).await;
-    while let Some(enc) = cascade.next() {
-        let mut args: Vec<String> = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-progress".into(),
-            "pipe:1".into(),
-            "-nostats".into(),
-            "-f".into(),
-            "concat".into(),
-            "-safe".into(),
-            "0".into(),
-            "-i".into(),
-            list_str.clone(),
-            "-map".into(),
-            "0:v:0?".into(),
-        ];
-        push_audio_maps(&mut args, &mux);
-        args.extend(["-fflags".into(), "+genpts".into()]);
-        if !vf.is_empty() {
-            args.push("-vf".into());
-            args.push(vf.clone());
-        }
-        if let Some(fc) = &mux.filter_complex {
-            args.push("-filter_complex".into());
-            args.push(fc.clone());
-        }
-        args.extend(encoder_args_sized(enc, video_kbps));
-        push_audio_output_args(&mut args, &mux, (SIZED_AUDIO_BPS / 1000) as u32);
-        args.extend([
-            "-movflags".into(),
-            "+faststart".into(),
-            "-map_chapters".into(),
-            "-1".into(),
-            output_path.clone(),
-        ]);
-        match run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await {
-            Ok(()) => {
-                cascade.succeeded(&app, enc);
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("[clippy] sized concat export {} failed: {}", enc, e);
-                cascade.failed(enc, e);
-            }
-        }
-    }
-    Err(cascade.into_error())
 }
 
 /// What every segment of a stitched export must do because some segment has
@@ -854,9 +859,51 @@ impl Uniform {
     }
 }
 
-/// Cut a single region (with its own crop + speed + the export-wide track mix)
-/// into `out_path`. `uniform` is what the export's other regions force on
-/// this one. Three paths from fastest to slowest:
+/// How a stitched export's segments are encoded, where they are encoded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Quality {
+    /// Visually lossless; the size is whatever it comes to.
+    High,
+    /// A fixed video bitrate, worked out from a size target.
+    Sized { video_kbps: u64 },
+}
+
+impl Quality {
+    fn video_args(self, encoder: &str) -> Vec<String> {
+        match self {
+            Quality::High => encoder_args_high_quality(encoder)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            Quality::Sized { video_kbps } => encoder_args_sized(encoder, video_kbps),
+        }
+    }
+
+    fn audio_kbps(self) -> u32 {
+        match self {
+            Quality::High => 192,
+            Quality::Sized { .. } => (SIZED_AUDIO_BPS / 1000) as u32,
+        }
+    }
+}
+
+/// What the cuts of one stitched export have in common.
+struct CutPlan<'a> {
+    src_path: &'a str,
+    /// The export-wide mix, under any region's own.
+    track_mix: &'a [TrackGain],
+    total_audio_tracks: usize,
+    preserve_multi_track: bool,
+    uniform: Uniform,
+    quality: Quality,
+    /// Encode with this encoder only, instead of walking the cascade.
+    encoder: Option<&'static str>,
+}
+
+/// Cut a single region (with its own crop + speed + audio mix) into
+/// `out_path`, reporting how far through the region it is (0..1).
+/// `plan.uniform` is what the export's other regions force on this one.
+/// Three paths from fastest to slowest:
 ///   * pure stream-copy (no filters at all; preserves whatever audio streams
 ///     the source had — fixed in this rewrite to use `-map` for every mux
 ///     output stream instead of the legacy hardcoded `0:a:0?` which silently
@@ -865,22 +912,22 @@ impl Uniform {
 ///   * full re-encode (crop/speed + maybe audio mix)
 async fn cut_segment(
     app: &AppHandle,
-    src_path: &str,
-    region: RegionExport,
+    plan: &CutPlan<'_>,
+    region: &RegionExport,
     out_path: &str,
-    track_mix: &[TrackGain],
-    total_audio_tracks: usize,
-    preserve_multi_track: bool,
-    uniform: Uniform,
+    on_progress: &mut (dyn FnMut(f64) + Send),
 ) -> Result<(), String> {
+    let src_path = plan.src_path;
+    let uniform = plan.uniform;
+    let segment_secs = region.effective_duration();
     let post_filters = build_audio_post_mix_filters(region.speed);
     // Per-region mix override wins; fall back to the export-wide mix.
-    let active_mix: &[TrackGain] = region.mix.as_deref().unwrap_or(track_mix);
+    let active_mix: &[TrackGain] = region.mix.as_deref().unwrap_or(plan.track_mix);
     let mux = build_audio_filter_complex(
         active_mix,
-        total_audio_tracks,
+        plan.total_audio_tracks,
         &post_filters,
-        preserve_multi_track,
+        plan.preserve_multi_track,
     );
     let mux = if uniform.audio_encode {
         mux.encoded()
@@ -908,13 +955,19 @@ async fn cut_segment(
                 format!("export: full re-encode — vf=[{}]", trunc(&vf, 80)),
             );
         }
-        let mut cascade = Cascade::start(app).await;
+        let mut cascade = match plan.encoder {
+            Some(enc) => Cascade::only(enc),
+            None => Cascade::start(app).await,
+        };
         while let Some(enc) = cascade.next() {
             let mut args: Vec<String> = vec![
                 "-y".into(),
                 "-hide_banner".into(),
                 "-loglevel".into(),
                 "error".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                "-nostats".into(),
                 "-ss".into(),
                 format!("{:.6}", region.in_secs),
                 "-to".into(),
@@ -933,8 +986,8 @@ async fn cut_segment(
                 args.push("-filter_complex".into());
                 args.push(fc.clone());
             }
-            args.extend(encoder_args_high_quality(enc).into_iter().map(String::from));
-            push_audio_output_args(&mut args, &mux, 192);
+            args.extend(plan.quality.video_args(enc));
+            push_audio_output_args(&mut args, &mux, plan.quality.audio_kbps());
             args.extend(["-map_chapters".into(), "-1".into(), out_path.into()]);
             let t0 = std::time::Instant::now();
             match crate::ffmpeg::run_ffmpeg(
@@ -942,8 +995,8 @@ async fn cut_segment(
                 crate::ffmpeg::JobKind::Export,
                 "cut",
                 args,
-                0.0,
-                |_, _| {},
+                segment_secs,
+                |frac, _| on_progress(frac),
             )
             .await
             {
@@ -987,6 +1040,9 @@ async fn cut_segment(
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-nostats".into(),
             "-ss".into(),
             format!("{:.6}", video_in),
             "-to".into(),
@@ -1002,7 +1058,7 @@ async fn cut_segment(
             args.push("-filter_complex".into());
             args.push(fc.clone());
         }
-        push_audio_output_args(&mut args, &mux, 192);
+        push_audio_output_args(&mut args, &mux, plan.quality.audio_kbps());
         args.extend([
             "-avoid_negative_ts".into(),
             "make_zero".into(),
@@ -1016,8 +1072,8 @@ async fn cut_segment(
             crate::ffmpeg::JobKind::Export,
             "cut",
             args,
-            0.0,
-            |_, _| {},
+            segment_secs,
+            |frac, _| on_progress(frac),
         )
         .await?;
         diag(
@@ -1042,6 +1098,9 @@ async fn cut_segment(
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
         "-ss".into(),
         format!("{:.6}", snapped_in),
         "-to".into(),
@@ -1066,20 +1125,42 @@ async fn cut_segment(
         crate::ffmpeg::JobKind::Export,
         "cut",
         args,
-        0.0,
-        |_, _| {},
+        segment_secs,
+        |frac, _| on_progress(frac),
     )
     .await
 }
 
+/// Whether a stitched export keeps the source's tracks apart. Any region
+/// whose effective mix (its override, else the export-wide mix) is
+/// non-default folds to one stream by rule — and then every region must
+/// fold with it, or stage 2 would join segments with different stream
+/// counts.
+fn stitched_preserve(
+    regions: &[RegionExport],
+    track_mix: &[TrackGain],
+    total_tracks: usize,
+    preserve_multi_track: bool,
+) -> bool {
+    // Same default-mix gate build_audio_filter_complex applies.
+    let mix_is_default = |m: &[TrackGain]| -> bool {
+        m.is_empty() || m.len() == total_tracks && m.iter().all(|t| (t.volume - 1.0).abs() < 1e-6)
+    };
+    preserve_multi_track
+        && regions
+            .iter()
+            .all(|r| mix_is_default(r.mix.as_deref().unwrap_or(track_mix)))
+}
+
 /// Concatenate N regions from the same source into a single output file.
 ///
-/// Two-stage stream-copy: cut each region into a clean intermediate MP4 first
-/// (keyframe-aligned input seek, self-contained file), then concat the
-/// intermediates with `-c copy`. Earlier versions fed `inpoint`/`outpoint` of
-/// the same source straight into the concat demuxer, which left mid-GOP frags
-/// at boundaries and caused frozen video while audio continued. Boundaries
-/// still snap to source keyframes (~1 s with OBS keyframe=1). No re-encode.
+/// Two stages: cut each region into a clean intermediate MP4 first, then
+/// concat the intermediates with `-c copy`. Earlier versions fed
+/// `inpoint`/`outpoint` of the same source straight into the concat demuxer,
+/// which left mid-GOP frags at boundaries and caused frozen video while
+/// audio continued. When no region needs encoding the cuts are stream
+/// copies, and boundaries snap to source keyframes (~1 s with OBS
+/// keyframe=1).
 #[tauri::command]
 pub async fn export_concat(
     app: AppHandle,
@@ -1103,39 +1184,66 @@ pub async fn export_concat(
             track_mix.as_ref().map(|v| v.len()).unwrap_or(0),
         ),
     );
-    if regions.is_empty() {
-        diag(&app, "[export] export_concat REJECTED · no regions");
-        return Err("no regions to concat".into());
-    }
-    let preserve_multi_track = preserve_multi_track.unwrap_or(false);
     let mix = track_mix.unwrap_or_default();
     let total_tracks = total_audio_tracks.unwrap_or(1) as usize;
-    // Same default-mix gate build_audio_filter_complex applies.
-    let mix_is_default = |m: &[TrackGain]| -> bool {
-        m.is_empty() || m.len() == total_tracks && m.iter().all(|t| (t.volume - 1.0).abs() < 1e-6)
+    let preserve_multi_track = stitched_preserve(
+        &regions,
+        &mix,
+        total_tracks,
+        preserve_multi_track.unwrap_or(false),
+    );
+    let plan = CutPlan {
+        src_path: &src_path,
+        track_mix: &mix,
+        total_audio_tracks: total_tracks,
+        preserve_multi_track,
+        // One region that must encode makes them all encode — see `Uniform`.
+        uniform: Uniform::for_regions(&regions, &mix, total_tracks, preserve_multi_track),
+        quality: Quality::High,
+        encoder: None,
     };
-    // Any region whose EFFECTIVE mix (its override, else the export-wide mix)
-    // is non-default forces the audio re-encode path in its cut...
-    let mix_active = regions
-        .iter()
-        .any(|r| !mix_is_default(r.mix.as_deref().unwrap_or(&mix)));
-    // ...and collapses the WHOLE stitched export to one audio stream: mixed
-    // cuts fold to a single stream by rule, so every cut must fold with them
-    // or stage 2 would concat intermediates with mismatched stream counts.
-    let preserve_multi_track = preserve_multi_track && !mix_active;
+    stitch(&app, &plan, &regions, &output_path, None).await
+}
+
+/// Why `regions` can't be stitched into one video, if they can't.
+fn stitch_refusal(regions: &[RegionExport]) -> Option<String> {
+    let first = regions.first()?;
+    // One video track has one frame size.
+    if let Some(i) = regions.iter().position(|r| r.crop != first.crop) {
+        return Some(format!(
+            "stitched export needs the same crop in every region (region {} differs)",
+            i + 1
+        ));
+    }
+    None
+}
+
+/// The two stages of a stitched video export: cut every region per `plan`,
+/// then join the cuts into `output_path`. With `max_bytes`, a result bigger
+/// than that is discarded and the error is [`OVER_TARGET`].
+async fn stitch(
+    app: &AppHandle,
+    plan: &CutPlan<'_>,
+    regions: &[RegionExport],
+    output_path: &str,
+    max_bytes: Option<u64>,
+) -> Result<(), String> {
+    if regions.is_empty() {
+        diag(app, "[export] stitch REJECTED · no regions");
+        return Err("no regions to concat".into());
+    }
     // Sum of post-speed durations — what the final output will actually be.
     let total_duration: f64 = regions.iter().map(|r| r.effective_duration()).sum();
     if total_duration < 0.05 {
-        diag(
-            &app,
-            "[export] export_concat REJECTED · total duration too short",
-        );
+        diag(app, "[export] stitch REJECTED · total duration too short");
         return Err("total duration is too short to export".into());
     }
-    // One region that must encode makes them all encode — see `Uniform`.
-    let uniform = Uniform::for_regions(&regions, &mix, total_tracks, preserve_multi_track);
+    if let Some(why) = stitch_refusal(regions) {
+        diag(app, format!("[export] stitch REJECTED · {why}"));
+        return Err(why);
+    }
     // Stage 1 dominates wall-clock when the regions are encoded.
-    let stage1_share = if uniform.video_reencode || uniform.audio_encode {
+    let stage1_share = if plan.uniform.video_reencode || plan.uniform.audio_encode {
         0.85
     } else {
         0.4
@@ -1150,38 +1258,30 @@ pub async fn export_concat(
 
     let mut temps = TempFiles::default();
 
-    // Stage 1: cut each region into its own clean MP4 intermediate. Per-region
-    // crop + speed are applied here; segments may have different dimensions if
-    // crops differ — the frontend gates that case for stitched mode.
+    // Stage 1: cut each region into its own clean MP4 intermediate, with its
+    // own speed and audio mix applied.
     let start = std::time::Instant::now();
     let mut temp_segments: Vec<String> = Vec::with_capacity(regions.len());
     let mut produced_secs: f64 = 0.0;
     for (idx, region) in regions.iter().enumerate() {
         let seg_str = temps.add(temp_dir.join(format!("seg-{}-{}.mp4", stamp, idx)));
-        if let Err(e) = cut_segment(
-            &app,
-            &src_path,
-            region.clone(),
-            &seg_str,
-            &mix,
-            total_tracks,
-            preserve_multi_track,
-            uniform,
-        )
-        .await
-        {
+        let region_secs = region.effective_duration();
+        let app_emit = app.clone();
+        let mut on_progress = move |frac: f64| {
+            let done = produced_secs + frac.clamp(0.0, 1.0) * region_secs;
+            let _ = app_emit.emit(
+                "export:progress",
+                ExportProgress {
+                    progress: (done / total_duration * stage1_share).clamp(0.0, stage1_share),
+                    elapsed_secs: start.elapsed().as_secs_f64(),
+                },
+            );
+        };
+        if let Err(e) = cut_segment(app, plan, region, &seg_str, &mut on_progress).await {
             return Err(cut_error(idx + 1, e));
         }
         temp_segments.push(seg_str);
-        produced_secs += region.effective_duration();
-        let progress = (produced_secs / total_duration * stage1_share).clamp(0.0, stage1_share);
-        let _ = app.emit(
-            "export:progress",
-            ExportProgress {
-                progress,
-                elapsed_secs: start.elapsed().as_secs_f64(),
-            },
-        );
+        produced_secs += region_secs;
     }
 
     // Stage 2: concat the intermediates with stream copy. `uniform` made
@@ -1202,7 +1302,7 @@ pub async fn export_concat(
     // everything through. Using `0:a?` (all audio streams,
     // optional) instead of `0:a:0?` is what makes preserve work end-to-end —
     // the old hardcoded first-stream map was the silent track-loss bug.
-    let mut concat_args: Vec<String> = vec![
+    let concat_args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1222,20 +1322,19 @@ pub async fn export_concat(
         "0:a?".into(),
         "-c".into(),
         "copy".into(),
-    ];
-    concat_args.extend([
         "-movflags".into(),
         "+faststart".into(),
         "-map_chapters".into(),
         "-1".into(),
-        output_path.clone(),
-    ]);
+        output_path.into(),
+    ];
     let app_emit = app.clone();
     run_to_output(
-        &app,
+        app,
         "concat",
         concat_args,
         total_duration,
+        max_bytes,
         move |frac, elapsed| {
             let progress = (stage1_share + frac * (1.0 - stage1_share)).min(1.0);
             let _ = app_emit.emit(
@@ -1249,11 +1348,8 @@ pub async fn export_concat(
     )
     .await?;
     diag(
-        &app,
-        format!(
-            "export_concat: done in {:.1}s",
-            start.elapsed().as_secs_f64()
-        ),
+        app,
+        format!("stitch: done in {:.1}s", start.elapsed().as_secs_f64()),
     );
     Ok(())
 }
@@ -1543,10 +1639,13 @@ pub async fn export_clip_audio(
     run_ffmpeg_with_progress(&app, args, effective_dur, "export:progress").await
 }
 
-/// Export N regions concatenated as a single MP3. Single-pass: ffmpeg's concat
-/// demuxer feeds the regions straight into libmp3lame. Speed applies uniformly
-/// across all regions (single-pass means we can't do per-region filters).
-/// Frontend should gate mixed-speed cases.
+/// Export N regions concatenated as a single MP3. Two stages, like the
+/// video stitch: each region's audio is cut to PCM with its own mix and
+/// speed, then the cuts are joined and encoded once by libmp3lame.
+///
+/// (It used to be one pass through the concat demuxer's `inpoint`/
+/// `outpoint`. On a file with video those seek to the keyframe before the
+/// in-point, audio included: two 1 s regions came out 3.2 s long.)
 #[tauri::command]
 pub async fn export_concat_audio(
     app: AppHandle,
@@ -1578,21 +1677,9 @@ pub async fn export_concat_audio(
     }
     let mix = track_mix.unwrap_or_default();
     let total_tracks = total_audio_tracks.unwrap_or(1) as usize;
-    let first = regions[0].clone();
-    for (i, r) in regions.iter().enumerate().skip(1) {
-        if r.speed != first.speed || r.mix != first.mix {
-            diag(
-                &app,
-                format!(
-                    "[export] export_concat_audio REJECTED · region {} differs in speed/mix from region 1",
-                    i + 1
-                ),
-            );
-            return Err(format!(
-                "stitched MP3 export needs uniform speed and audio mix across regions (region {} differs)",
-                i + 1
-            ));
-        }
+    if total_tracks == 0 {
+        diag(&app, "[export] export_concat_audio REJECTED · no audio");
+        return Err(NO_AUDIO_FOR_MP3.into());
     }
     let total_duration: f64 = regions.iter().map(|r| r.effective_duration()).sum();
     if total_duration < 0.05 {
@@ -1602,13 +1689,6 @@ pub async fn export_concat_audio(
         );
         return Err("total duration too short".into());
     }
-    let post_filters = build_audio_post_mix_filters(first.speed);
-    let active_mix: &[TrackGain] = first.mix.as_deref().unwrap_or(&mix);
-    let mux = build_audio_filter_complex(active_mix, total_tracks, &post_filters, false);
-    if mux.maps.is_empty() {
-        diag(&app, "[export] export_concat_audio REJECTED · no audio");
-        return Err(NO_AUDIO_FOR_MP3.into());
-    }
 
     let temp_dir = std::env::temp_dir().join("clippy");
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
@@ -1617,17 +1697,53 @@ pub async fn export_concat_audio(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mut temps = TempFiles::default();
+
+    // Stage 1: each region's audio, mixed and sped up, as PCM. Decoding and
+    // filtering is quick; it gets half the progress bar.
+    const STAGE1_SHARE: f64 = 0.5;
+    let start = std::time::Instant::now();
+    let mut segments: Vec<String> = Vec::with_capacity(regions.len());
+    let mut produced_secs: f64 = 0.0;
+    for (idx, region) in regions.iter().enumerate() {
+        // Matroska rather than WAV: no 4 GB ceiling on a long stitch.
+        let seg = temps.add(temp_dir.join(format!("seg-mp3-{}-{}.mka", stamp, idx)));
+        let region_secs = region.effective_duration();
+        let args = audio_cut_args(&src_path, region, &mix, total_tracks, &seg);
+        let app_emit = app.clone();
+        let cut = crate::ffmpeg::run_ffmpeg(
+            &app,
+            crate::ffmpeg::JobKind::Export,
+            "cut",
+            args,
+            region_secs,
+            move |frac, _| {
+                let done = produced_secs + frac.clamp(0.0, 1.0) * region_secs;
+                let _ = app_emit.emit(
+                    "export:progress",
+                    ExportProgress {
+                        progress: (done / total_duration * STAGE1_SHARE).clamp(0.0, STAGE1_SHARE),
+                        elapsed_secs: start.elapsed().as_secs_f64(),
+                    },
+                );
+            },
+        )
+        .await;
+        if let Err(e) = cut {
+            return Err(cut_error(idx + 1, e));
+        }
+        segments.push(seg);
+        produced_secs += region_secs;
+    }
+
+    // Stage 2: join the cuts and encode the MP3.
     let list_str = temps.add(temp_dir.join(format!("concat-mp3-{}.txt", stamp)));
-    let escaped = escape_concat_path(&src_path)?;
     let mut content = String::new();
-    for r in &regions {
-        content.push_str(&format!("file '{}'\n", escaped));
-        content.push_str(&format!("inpoint {:.6}\n", r.in_secs));
-        content.push_str(&format!("outpoint {:.6}\n", r.out_secs));
+    for seg in &segments {
+        content.push_str(&format!("file '{}'\n", escape_concat_path(seg)?));
     }
     std::fs::write(&list_str, &content).map_err(|e| e.to_string())?;
 
-    let mut args: Vec<String> = vec![
+    let args: Vec<String> = vec![
         "-y".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1642,13 +1758,6 @@ pub async fn export_concat_audio(
         "-i".into(),
         list_str,
         "-vn".into(),
-    ];
-    push_audio_maps(&mut args, &mux);
-    if let Some(fc) = mux.filter_complex {
-        args.push("-filter_complex".into());
-        args.push(fc);
-    }
-    args.extend([
         "-c:a".into(),
         "libmp3lame".into(),
         "-b:a".into(),
@@ -1656,8 +1765,76 @@ pub async fn export_concat_audio(
         "-map_chapters".into(),
         "-1".into(),
         output_path,
+    ];
+    let app_emit = app.clone();
+    run_to_output(
+        &app,
+        "export",
+        args,
+        total_duration,
+        None,
+        move |frac, elapsed| {
+            let _ = app_emit.emit(
+                "export:progress",
+                ExportProgress {
+                    progress: (STAGE1_SHARE + frac * (1.0 - STAGE1_SHARE)).min(1.0),
+                    elapsed_secs: elapsed,
+                },
+            );
+        },
+    )
+    .await
+}
+
+/// Args cutting one region's audio — its mix and speed applied — to stereo
+/// 48 kHz PCM at `out_path`, for the MP3 stitch to join.
+fn audio_cut_args(
+    src_path: &str,
+    region: &RegionExport,
+    track_mix: &[TrackGain],
+    total_tracks: usize,
+    out_path: &str,
+) -> Vec<String> {
+    let mux = build_audio_filter_complex(
+        region.mix.as_deref().unwrap_or(track_mix),
+        total_tracks,
+        &build_audio_post_mix_filters(region.speed),
+        false,
+    );
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        "-ss".into(),
+        format!("{:.6}", region.in_secs),
+        "-to".into(),
+        format!("{:.6}", region.out_secs),
+        "-i".into(),
+        src_path.into(),
+        "-vn".into(),
+    ];
+    push_audio_maps(&mut args, &mux);
+    if let Some(fc) = mux.filter_complex {
+        args.push("-filter_complex".into());
+        args.push(fc);
+    }
+    // Every cut in the same format, whatever its plan, so they join cleanly.
+    args.extend([
+        "-c:a".into(),
+        "pcm_s16le".into(),
+        "-ac".into(),
+        "2".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-map_chapters".into(),
+        "-1".into(),
+        out_path.into(),
     ]);
-    run_ffmpeg_with_progress(&app, args, total_duration, "export:progress").await
+    args
 }
 
 // ---- GIF + PNG export ----
@@ -1760,11 +1937,20 @@ pub async fn export_concat_gif(
 
     // Stage 1: cut each region (per-region filters baked in). No audio, so
     // only the video has to match across segments.
-    let uniform = Uniform {
-        video_reencode: regions
-            .iter()
-            .any(|r| forces_video_reencode(r.crop, r.speed)),
-        audio_encode: false,
+    let plan = CutPlan {
+        src_path: &src_path,
+        // A GIF has no audio: zero tracks keeps it out of the segments too.
+        track_mix: &[],
+        total_audio_tracks: 0,
+        preserve_multi_track: false,
+        uniform: Uniform {
+            video_reencode: regions
+                .iter()
+                .any(|r| forces_video_reencode(r.crop, r.speed)),
+            audio_encode: false,
+        },
+        quality: Quality::High,
+        encoder: None,
     };
     let start = std::time::Instant::now();
     let mut temps = TempFiles::default();
@@ -1772,31 +1958,23 @@ pub async fn export_concat_gif(
     let mut produced_secs: f64 = 0.0;
     for (idx, region) in regions.iter().enumerate() {
         let seg_str = temps.add(temp_dir.join(format!("seg-gif-{}-{}.mp4", stamp, idx)));
-        // A GIF has no audio: zero tracks keeps it out of the segments too.
-        if let Err(e) = cut_segment(
-            &app,
-            &src_path,
-            region.clone(),
-            &seg_str,
-            &[],
-            0,
-            false,
-            uniform,
-        )
-        .await
-        {
+        let region_secs = region.effective_duration();
+        let app_emit = app.clone();
+        let mut on_progress = move |frac: f64| {
+            let done = produced_secs + frac.clamp(0.0, 1.0) * region_secs;
+            let _ = app_emit.emit(
+                "export:progress",
+                ExportProgress {
+                    progress: (done / total_duration * 0.7).clamp(0.0, 0.7),
+                    elapsed_secs: start.elapsed().as_secs_f64(),
+                },
+            );
+        };
+        if let Err(e) = cut_segment(&app, &plan, region, &seg_str, &mut on_progress).await {
             return Err(cut_error(idx + 1, e));
         }
         temp_segments.push(seg_str);
-        produced_secs += region.effective_duration();
-        let progress = (produced_secs / total_duration * 0.7).clamp(0.0, 0.7);
-        let _ = app.emit(
-            "export:progress",
-            ExportProgress {
-                progress,
-                elapsed_secs: start.elapsed().as_secs_f64(),
-            },
-        );
+        produced_secs += region_secs;
     }
 
     // Stage 2: build a concat list, run through palette pipeline.
@@ -2438,6 +2616,82 @@ mod tests {
     fn a_cancelled_cut_is_not_reported_as_a_failed_region() {
         assert_eq!(cut_error(2, crate::ffmpeg::CANCELLED.into()), "cancelled");
         assert_eq!(cut_error(2, "boom".into()), "region 2 cut failed: boom");
+    }
+
+    // ----- stitched exports: what may differ between regions -----
+
+    #[test]
+    fn stitch_refuses_only_differing_crops() {
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 360,
+        };
+        let mut cropped = region(None, None);
+        cropped.crop = Some(crop);
+        let why = stitch_refusal(&[region(None, None), cropped.clone()]).unwrap();
+        assert!(why.contains("region 2"), "{why}");
+        assert!(stitch_refusal(&[cropped.clone(), cropped]).is_none());
+        // Speed and mix are per region: each is cut on its own.
+        let varied = [
+            region(Some(2.0), None),
+            region(None, Some(vec![gain(0, 0.5)])),
+        ];
+        assert!(stitch_refusal(&varied).is_none());
+    }
+
+    #[test]
+    fn stitch_preserves_tracks_only_while_every_region_is_unmixed() {
+        let plain = [region(None, None), region(Some(2.0), None)];
+        assert!(stitched_preserve(&plain, &[], 3, true));
+        assert!(!stitched_preserve(&plain, &[], 3, false));
+        // One mixed region folds to one stream, so they all must.
+        let mixed = [region(None, None), region(None, Some(vec![gain(0, 0.5)]))];
+        assert!(!stitched_preserve(&mixed, &[], 3, true));
+        // A non-default export-wide mix under an unset region counts too.
+        assert!(!stitched_preserve(&plain, &[gain(1, 0.0)], 3, true));
+    }
+
+    #[test]
+    fn sized_cuts_use_the_budgeted_bitrates() {
+        let q = Quality::Sized { video_kbps: 1500 };
+        let v = q.video_args("libx264").join(" ");
+        assert!(v.contains("-b:v 1500k"), "{v}");
+        assert_eq!(q.audio_kbps(), 96);
+        let v = Quality::High.video_args("libx264").join(" ");
+        assert!(v.contains("-crf 20"), "{v}");
+        assert_eq!(Quality::High.audio_kbps(), 192);
+    }
+
+    #[test]
+    fn an_oversized_result_is_told_apart_from_a_failure() {
+        assert_eq!(target_bytes(10.0), 10 * 1024 * 1024);
+        assert!(is_over_target(&format!(
+            "{OVER_TARGET}: 11000000 bytes, limit 10485760"
+        )));
+        assert!(!is_over_target("ffmpeg exited with code Some(1): boom"));
+        assert!(!is_over_target(crate::ffmpeg::CANCELLED));
+    }
+
+    #[test]
+    fn mp3_cuts_are_all_the_same_pcm_whatever_the_region_does() {
+        let cut = |r: &RegionExport| audio_cut_args("in.mp4", r, &[], 2, "seg.mka").join(" ");
+        // Seeks on the input, so the cut starts at the in-point itself.
+        let plain = cut(&region(None, None));
+        assert!(
+            plain.starts_with("-y -hide_banner -loglevel error -progress pipe:1 -nostats -ss 0.000000 -to 5.000000 -i in.mp4 -vn"),
+            "{plain}"
+        );
+        let fast_quiet = cut(&region(Some(2.0), Some(vec![gain(0, 0.5), gain(1, 0.0)])));
+        assert!(fast_quiet.contains("volume=0.5000"), "{fast_quiet}");
+        assert!(fast_quiet.contains("atempo=2.0000"), "{fast_quiet}");
+        for args in [plain, fast_quiet] {
+            assert!(
+                args.ends_with("-c:a pcm_s16le -ac 2 -ar 48000 -map_chapters -1 seg.mka"),
+                "{args}"
+            );
+        }
     }
 
     // ----- stitched exports: segments must match -----

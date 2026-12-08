@@ -11,9 +11,8 @@ import {
   type ExportMode,
   type GifResolution,
   type SizeLimit,
-  type TrackMix,
 } from "./types";
-import { stitchBlock, STITCH_BLOCK_MESSAGE } from "./stitch-rules";
+import { stitchBlock } from "./stitch-rules";
 import { SettingsLabel, Toggle } from "./settings/primitives";
 
 /**
@@ -63,10 +62,7 @@ function Segmented<T>(props: {
 }
 
 export function ExportModal(props: {
-  clips: Array<{ inSecs: number; outSecs: number; crop?: Crop; speed?: number; mix?: TrackMix }>;
-  /** The clip-wide audio mix, under any region's own. */
-  trackMix: TrackMix;
-  totalTracks: number;
+  clips: Array<{ inSecs: number; outSecs: number; crop?: Crop; speed?: number }>;
   mode: ExportMode;
   setMode: (m: ExportMode) => void;
   size: SizeLimit;
@@ -114,16 +110,8 @@ export function ExportModal(props: {
     !isAudio &&
     props.clips.length > 1 &&
     props.clips.some((c) => !cropsEqual(c.crop, props.clips[0].crop));
-  // Why these regions can't be stitched in this format, if they can't.
-  const block = isStitch
-    ? stitchBlock(props.clips, {
-        format: props.format,
-        sized: props.size.kind === "mb",
-        trackMix: props.trackMix,
-        totalTracks: props.totalTracks,
-      })
-    : null;
-  const stitchBlocked = block != null;
+  // The one thing regions must share to be stitched: the crop (not for MP3).
+  const stitchBlocked = isStitch && stitchBlock(props.clips, props.format) != null;
   const anyCropped = !isAudio && props.clips.some((c) => !!c.crop);
   const anySpeedAdjusted = props.clips.some((c) => (c.speed ?? 1) !== 1);
 
@@ -321,9 +309,6 @@ export function ExportModal(props: {
               <div className="estimate-warning">
                 ⚠ GIFs over ~10 s get huge fast. Consider trimming or splitting.
               </div>
-            )}
-            {block && block !== "crop" && (
-              <div className="estimate-warning">⚠ {STITCH_BLOCK_MESSAGE[block]}</div>
             )}
             {!isStitch && props.clips.length > 1 && (
               <ul className="estimate-per-clip">
