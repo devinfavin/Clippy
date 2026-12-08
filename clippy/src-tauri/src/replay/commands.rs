@@ -124,6 +124,8 @@ pub fn replay_start(
         fps: fps.unwrap_or(60).clamp(15, 240),
         resolution_mode: resolution_mode.unwrap_or(ResolutionMode::Source),
         encoder_preference: encoder_preference.unwrap_or(EncoderPreference::Auto),
+        // "Auto" in Settings arrives as null, and means this default: the UI
+        // labels it "Auto (2 s)". It is not the encoder's own choice of GOP.
         keyframe_interval_secs: keyframe_interval_secs.unwrap_or(Some(2)),
         max_concurrent_workers: max_concurrent_workers.unwrap_or(3).clamp(1, 10),
     };

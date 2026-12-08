@@ -1088,7 +1088,8 @@ function ReplaySettingsImpl({ section }: { section: ReplaySection }) {
               value={keyframeSecs}
               onChange={(v) => setKeyframeSecs(Number(v))}
               options={[
-                { value: 0, label: "Auto" },
+                // Auto is the app's default, which is 2 seconds: say so.
+                { value: 0, label: "Auto (2 s)" },
                 { value: 1, label: "1 second" },
                 { value: 2, label: "2 seconds" },
                 { value: 4, label: "4 seconds" },
