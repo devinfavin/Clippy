@@ -1517,7 +1517,13 @@ function Editor() {
       }
     }
   }, [handleOpen, playPause, stepFrames, seek, duration, setIn, setOut, handleExport, toggleLoopRegion, regions, cropCurrentRegion, saveCurrentFrame, undo, redo, libraryOpen]);
-  useGlobalKeybinds({ keybinds, listeningAction, phase, dispatch: dispatchKeybind });
+  useGlobalKeybinds({
+    keybinds,
+    listeningAction,
+    phase,
+    blocked: exportOpen || keybindsOpen || tipsOpen,
+    dispatch: dispatchKeybind,
+  });
   useKeybindCapture({
     active: keybindsOpen && settingsTab === "keyboard",
     listeningAction,
