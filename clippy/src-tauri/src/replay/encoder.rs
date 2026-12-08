@@ -651,8 +651,27 @@ pub mod windows_impl {
         unsafe { device_manager.ResetDevice(d3d_device, reset_token)? };
 
         // Hand the device manager to the encoder.
+        //
+        // An encoder that works in system memory answers E_NOTIMPL here.
+        // That is the software (CPU) encoder: what "Software (CPU)" in
+        // Settings picks, and what Auto falls back to on a machine with no
+        // hardware encoder. It is also a synchronous MFT, which the worker's
+        // event loop couldn't drive. Say so, instead of a bare "Not
+        // implemented".
         let dm_unk: windows::core::IUnknown = device_manager.cast()?;
-        unsafe { encoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dm_unk.as_raw() as usize)? };
+        unsafe { encoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dm_unk.as_raw() as usize) }
+            .map_err(|e| {
+                if e.code() == windows::Win32::Foundation::E_NOTIMPL {
+                    windows::core::Error::new(
+                        windows::Win32::Foundation::E_NOTIMPL,
+                        format!(
+                            "{encoder_name} can't encode frames straight from the GPU, which the replay buffer needs. The software (CPU) encoder is like this: choose a hardware encoder in Settings → Replay"
+                        ),
+                    )
+                } else {
+                    e
+                }
+            })?;
 
         // Output type (H.264) must be set before input type.
         let output_type: IMFMediaType = unsafe { MFCreateMediaType()? };
