@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -39,6 +39,18 @@ const UNKEPT_OPTIONS = [
 ] as const;
 const GB = 1_073_741_824;
 
+type PendingPolicy = { capGb: number; unkeptDays: number; dry: StoragePruneResult };
+
+/** `storage_prune` arguments for a policy, or null when both parts are off. */
+function policyArgs(
+  capGb: number,
+  unkeptDays: number,
+): { capBytes: number | null; unkeptMaxDays: number | null } | null {
+  const capBytes = capGb > 0 ? Math.round(capGb * GB) : null;
+  const unkeptMaxDays = unkeptDays > 0 ? unkeptDays : null;
+  return capBytes == null && unkeptMaxDays == null ? null : { capBytes, unkeptMaxDays };
+}
+
 function loadNum(key: string, dflt: number): number {
   const raw = localStorage.getItem(key);
   if (raw == null) return dflt;
@@ -62,7 +74,12 @@ export function StorageSettingsTab() {
   const [busy, setBusy] = useState<"prune" | "open" | null>(null);
   const [capGb, setCapGbState] = useState<number>(() => loadNum(LS.capGb, 0));
   const [unkeptDays, setUnkeptDaysState] = useState<number>(() => loadNum(LS.unkeptDays, 0));
-  const [confirm, setConfirm] = useState<StoragePruneResult | null>(null);
+  // A cap / unkept change that would delete files, waiting on the prompt.
+  // The setting only takes effect (and is only persisted) on Delete; Cancel
+  // leaves the policy as it was.
+  const [confirm, setConfirm] = useState<PendingPolicy | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
 
   const refresh = useCallback(() => {
     invoke<StorageUsage>("storage_usage")
@@ -81,50 +98,69 @@ export function StorageSettingsTab() {
   useEffect(() => { refreshExportDir(); }, [refreshExportDir]);
 
   // Persist settings locally so the App.tsx startup prune can read them.
+  // Only a policy in effect is ever written: the startup prune runs it with
+  // no prompt, so a value the user declined must never reach localStorage.
   useEffect(() => { localStorage.setItem(LS.capGb, String(capGb)); }, [capGb]);
   useEffect(() => { localStorage.setItem(LS.unkeptDays, String(unkeptDays)); }, [unkeptDays]);
 
-  // Run the backend prune with the current settings. If we'd delete files,
-  // gate behind a confirmation modal — the user shouldn't lose clips from a
-  // setting change with no explicit go-ahead.
-  const applyPolicy = useCallback(async (nextCapGb: number, nextUnkept: number) => {
-    const cap_bytes = nextCapGb > 0 ? Math.round(nextCapGb * GB) : null;
-    const unkept_max_days = nextUnkept > 0 ? nextUnkept : null;
-    if (cap_bytes == null && unkept_max_days == null) return;
-    try {
-      const dry = await invoke<StoragePruneResult>("storage_prune", {
-        capBytes: cap_bytes, unkeptMaxDays: unkept_max_days, dryRun: true,
-      });
-      if (dry.removed_count > 0) {
-        setConfirm(dry);
-      }
-    } catch {}
-  }, []);
+  const applyPolicy = (nextCapGb: number, nextUnkept: number) => {
+    setCapGbState(nextCapGb);
+    setUnkeptDaysState(nextUnkept);
+  };
 
-  const setCapGb = (v: number) => {
-    setCapGbState(v);
-    void applyPolicy(v, unkeptDays);
+  // A cap / unkept change. Ask the backend what the new policy would delete
+  // first: nothing → it takes effect; something → it waits on the prompt,
+  // because the user shouldn't lose clips to a setting change they didn't
+  // explicitly agree to.
+  const requestPolicy = async (nextCapGb: number, nextUnkept: number) => {
+    const seq = ++requestSeq.current;
+    setPolicyError(null);
+    const args = policyArgs(nextCapGb, nextUnkept);
+    if (!args) {
+      // Both off: nothing can be deleted.
+      setConfirm(null);
+      applyPolicy(nextCapGb, nextUnkept);
+      return;
+    }
+    try {
+      const dry = await invoke<StoragePruneResult>("storage_prune", { ...args, dryRun: true });
+      if (seq !== requestSeq.current) return; // a later change superseded this one
+      if (dry.removed_count > 0) {
+        setConfirm({ capGb: nextCapGb, unkeptDays: nextUnkept, dry });
+      } else {
+        setConfirm(null);
+        applyPolicy(nextCapGb, nextUnkept);
+      }
+    } catch (e) {
+      // Couldn't preview what it would delete, so don't turn it on.
+      if (seq === requestSeq.current) setPolicyError(`Couldn't check what this would delete: ${e}`);
+    }
   };
-  const setUnkeptDays = (v: number) => {
-    setUnkeptDaysState(v);
-    void applyPolicy(capGb, v);
-  };
+
+  // What the controls show: the pending change while its prompt is up.
+  const shownCapGb = confirm ? confirm.capGb : capGb;
+  const shownUnkeptDays = confirm ? confirm.unkeptDays : unkeptDays;
+  const setCapGb = (v: number) => void requestPolicy(v, shownUnkeptDays);
+  const setUnkeptDays = (v: number) => void requestPolicy(shownCapGb, v);
 
   const confirmPrune = async () => {
     if (!confirm) return;
+    const args = policyArgs(confirm.capGb, confirm.unkeptDays);
     setBusy("prune");
     try {
-      const cap_bytes = capGb > 0 ? Math.round(capGb * GB) : null;
-      const unkept_max_days = unkeptDays > 0 ? unkeptDays : null;
-      await invoke<StoragePruneResult>("storage_prune", {
-        capBytes: cap_bytes, unkeptMaxDays: unkept_max_days, dryRun: false,
-      });
-    } catch {}
+      if (args) await invoke<StoragePruneResult>("storage_prune", { ...args, dryRun: false });
+      applyPolicy(confirm.capGb, confirm.unkeptDays);
+    } catch (e) {
+      setPolicyError(`Cleanup failed: ${e}`);
+    }
     setBusy(null);
     setConfirm(null);
     refresh();
   };
-  const cancelPrune = () => setConfirm(null);
+  const cancelPrune = () => {
+    requestSeq.current++;
+    setConfirm(null);
+  };
 
   const openSaveDir = async () => {
     if (!usage) return;
@@ -331,19 +367,19 @@ export function StorageSettingsTab() {
           <SettingsRow
             title="Storage cap"
             subtitle={
-              capGb === 0
+              shownCapGb === 0
                 ? "Off — Clippy won't trim saved replays automatically."
                 : "When usage hits the cap, oldest replays are pruned first."
             }
           >
             <Stepper
-              value={capGb}
+              value={shownCapGb}
               onChange={setCapGb}
               min={0}
               max={2000}
               step={50}
               unit=" GB"
-              display={capGb === 0 ? "Off" : undefined}
+              display={shownCapGb === 0 ? "Off" : undefined}
             />
           </SettingsRow>
           <SettingsRow
@@ -351,26 +387,28 @@ export function StorageSettingsTab() {
             subtitle="Only applies to clips you never opened in the editor."
           >
             <SelectField
-              value={unkeptDays}
+              value={shownUnkeptDays}
               onChange={setUnkeptDays}
               options={UNKEPT_OPTIONS}
               width={140}
+              ariaLabel="Delete unkept replays after"
             />
           </SettingsRow>
         </SettingsGroup>
+        {policyError && <div className="settings-error">{policyError}</div>}
       </div>
 
       {/* Confirmation modal — appears whenever a settings change would
           delete files. Stays inside the settings dialog so the user doesn't
           lose context. */}
-      {confirm && confirm.removed_count > 0 && (
+      {confirm && (
         <div className="storage-prune-confirm">
           <div className="storage-prune-confirm-body">
             <div className="storage-prune-confirm-title">
-              Delete {confirm.removed_count} replay{confirm.removed_count === 1 ? "" : "s"}?
+              Delete {confirm.dry.removed_count} replay{confirm.dry.removed_count === 1 ? "" : "s"}?
             </div>
             <div className="storage-prune-confirm-sub">
-              This will free <strong>{fmtBytes(confirm.freed_bytes)}</strong>.
+              This will free <strong>{fmtBytes(confirm.dry.freed_bytes)}</strong>.
               Oldest files go first; anything you've opened in the editor is kept.
             </div>
             <div className="storage-prune-confirm-actions">
