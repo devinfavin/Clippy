@@ -8,6 +8,8 @@ pub mod commands;
 #[cfg(feature = "poc")]
 pub mod convert;
 pub mod coordinator;
+#[cfg(windows)]
+pub mod devices;
 pub mod encoder;
 #[cfg(windows)]
 pub mod encoder_probe;
@@ -191,6 +193,10 @@ pub struct ReplayState {
     /// The running channels while the buffer is on; shared by every worker.
     #[cfg(windows)]
     pub channels: Arc<Mutex<Option<channels::ChannelSet>>>,
+    /// The selected output and input devices' tracks while the buffer is
+    /// on; shared by every worker (see `devices`).
+    #[cfg(windows)]
+    pub devices: Arc<Mutex<Option<Arc<devices::DeviceSet>>>>,
     /// Each live worker's Game mix, so re-routing reaches it. Entries die
     /// with their worker.
     #[cfg(windows)]
@@ -213,6 +219,8 @@ impl ReplayState {
             #[cfg(windows)]
             channels: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
+            devices: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
             game_mixes: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -231,19 +239,25 @@ pub(super) fn prune_dead_coord(state: &ReplayState) {
         if !c.is_alive() {
             *guard = None;
             #[cfg(windows)]
-            stop_channels(state);
+            stop_session_audio(state);
         }
     }
 }
 
-/// Stop the session's app channels (joins their capture threads).
+/// Stop the session's app channels and device tracks (joins their capture
+/// threads).
 #[cfg(windows)]
-pub(super) fn stop_channels(state: &ReplayState) {
+pub(super) fn stop_session_audio(state: &ReplayState) {
     let set = match state.channels.lock() {
         Ok(mut g) => g.take(),
         Err(e) => e.into_inner().take(),
     };
     drop(set);
+    let devices = match state.devices.lock() {
+        Ok(mut g) => g.take(),
+        Err(e) => e.into_inner().take(),
+    };
+    drop(devices);
 }
 
 /// Capture mode for `replay_start`. Defaults to per-window when omitted.

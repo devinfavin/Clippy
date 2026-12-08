@@ -249,6 +249,82 @@ mod resolve_tests {
     }
 }
 
+// ---------- lost-stream recovery ----------
+//
+// A device's WASAPI stream dies when the endpoint is removed, reset or
+// reconfigured — Sonar restarting its virtual devices does it — and never
+// delivers again. The capture thread reopens it (same device, same format)
+// and carries on, keeping the ring and the encoder; the gap is silence.
+
+/// HRESULTs after which a stream never delivers again: device invalidated,
+/// audio service not running, resources invalidated.
+fn stream_is_dead(hresult: u32) -> bool {
+    matches!(hresult, 0x8889_0004 | 0x8889_0010 | 0x8889_0026)
+}
+
+/// Any other error this long without a good read also counts as lost.
+const LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait before reopening attempt `attempt` (0-based): 1, 2, 4, then 8 s.
+fn reopen_backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1 << attempt.min(3))
+}
+
+/// A reopened stream continues the ring only in the format it started in.
+fn same_pcm(a: &AudioFormat, b: &AudioFormat) -> bool {
+    a.sample_rate == b.sample_rate
+        && a.channels == b.channels
+        && a.bits_per_sample == b.bits_per_sample
+        && a.is_float == b.is_float
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn dead_stream_codes() {
+        // AUDCLNT_E_DEVICE_INVALIDATED, _SERVICE_NOT_RUNNING, _RESOURCES_INVALIDATED.
+        for hr in [0x8889_0004, 0x8889_0010, 0x8889_0026] {
+            assert!(stream_is_dead(hr), "{hr:#x}");
+        }
+        // AUDCLNT_E_BUFFER_OPERATION_PENDING passes; E_FAIL isn't one either.
+        assert!(!stream_is_dead(0x8889_000B));
+        assert!(!stream_is_dead(0x8000_4005));
+    }
+
+    #[test]
+    fn backoff_caps_at_eight_seconds() {
+        let secs: Vec<u64> = (0..6).map(|a| reopen_backoff(a).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 8, 8]);
+    }
+
+    #[test]
+    fn same_pcm_ignores_the_codec() {
+        let pcm = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            is_float: false,
+            codec: AudioCodec::Pcm,
+        };
+        let aac = AudioFormat {
+            codec: AudioCodec::Aac {
+                silent_frame: Arc::from(vec![0u8; 4]),
+            },
+            ..pcm.clone()
+        };
+        assert!(same_pcm(&pcm, &aac));
+        assert!(!same_pcm(
+            &pcm,
+            &AudioFormat {
+                sample_rate: 44_100,
+                ..pcm.clone()
+            }
+        ));
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use windows_impl::capture_wave_format;
 #[cfg(windows)]
@@ -256,7 +332,10 @@ pub use windows_impl::AudioCaptureHandle;
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{AudioCodec, AudioDevice, AudioFormat, AudioPacket, EndpointKind};
+    use super::{
+        reopen_backoff, same_pcm, stream_is_dead, AudioCodec, AudioDevice, AudioFormat,
+        AudioPacket, EndpointKind, LOST_AFTER,
+    };
     use std::collections::VecDeque;
     use std::sync::mpsc::{self, SyncSender};
     use std::sync::Arc;
@@ -418,6 +497,7 @@ mod windows_impl {
     }
 
     /// Where the capture thread should pull audio from.
+    #[derive(Clone)]
     pub enum CaptureSource {
         /// Output endpoint loopback. `None` = default render device.
         Device(Option<String>),
@@ -630,12 +710,7 @@ mod windows_impl {
             }
         }
 
-        let init_result = match source {
-            CaptureSource::Device(id) => init_capture(id, EndpointKind::Render),
-            CaptureSource::InputDevice(id) => init_capture(id, EndpointKind::Capture),
-            CaptureSource::Process(pid) => init_process_capture(pid),
-        };
-        let (audio_client, capture_client, mut format) = match init_result {
+        let (audio_client, capture_client, mut format) = match init_source(&source) {
             Ok(t) => t,
             Err(e) => {
                 let _ = init_tx.send(Err(e));
@@ -678,6 +753,16 @@ mod windows_impl {
         // We own a started stream from here on; the worker commits to
         // expecting packets from us once it sees this Ok.
         let _ = init_tx.send(Ok(format.clone()));
+
+        // The open stream; `None` while a lost one waits to be reopened. A
+        // device's stream is reopened (see `stream_is_dead`); a process
+        // capture ends with its process, which the channel mixer handles.
+        let recovers = !matches!(source, CaptureSource::Process(_));
+        let mut stream = Some((audio_client, capture_client));
+        let mut first_err_at: Option<Instant> = None;
+        let mut lost_at = Instant::now();
+        let mut reopen_attempt: u32 = 0;
+        let mut reopen_at = Instant::now();
 
         let bytes_per_sec = format.sample_rate * bytes_per_frame;
         // Rough cap on stored bytes to bound memory: duration_secs of audio + a little slack.
@@ -753,9 +838,13 @@ mod windows_impl {
             }
 
             // Drain whatever WASAPI has for us.
-            loop {
+            let mut lost: Option<windows::core::Error> = None;
+            while let Some((_, capture_client)) = &stream {
                 let next_size = match unsafe { capture_client.GetNextPacketSize() } {
-                    Ok(n) => n,
+                    Ok(n) => {
+                        first_err_at = None;
+                        n
+                    }
                     Err(e) => {
                         if !logged_get_size_err {
                             logged_get_size_err = true;
@@ -767,6 +856,12 @@ mod windows_impl {
                                     ),
                                 );
                             }
+                        }
+                        let since = *first_err_at.get_or_insert_with(Instant::now);
+                        if recovers
+                            && (stream_is_dead(e.code().0 as u32) || since.elapsed() >= LOST_AFTER)
+                        {
+                            lost = Some(e);
                         }
                         0
                     }
@@ -800,6 +895,9 @@ mod windows_impl {
                                 ),
                             );
                         }
+                    }
+                    if recovers && stream_is_dead(e.code().0 as u32) {
+                        lost = Some(e);
                     }
                     break;
                 }
@@ -916,6 +1014,55 @@ mod windows_impl {
                 // RAM during a flood.
             }
 
+            if let Some(e) = lost {
+                if let Some((client, _)) = stream.take() {
+                    let _ = unsafe { client.Stop() };
+                }
+                lost_at = Instant::now();
+                reopen_attempt = 0;
+                reopen_at = lost_at + reopen_backoff(0);
+                first_err_at = None;
+                if let Some(a) = &app {
+                    crate::diag(
+                        a,
+                        format!("[replay] audio: {label}: stream lost ({e}) — reopening; the gap records as silence"),
+                    );
+                }
+            }
+            if stream.is_none() && Instant::now() >= reopen_at {
+                match reopen(&source, &format) {
+                    Ok(s) => {
+                        stream = Some(s);
+                        // A fresh stream's QPC positions start a new anchor;
+                        // the encoder pads the gap (see `feed_aac`).
+                        qpc_anchor = None;
+                        logged_get_size_err = false;
+                        logged_get_buffer_err = false;
+                        if let Some(a) = &app {
+                            crate::diag(
+                                a,
+                                format!(
+                                    "[replay] audio: {label}: reopened after {:.1}s",
+                                    lost_at.elapsed().as_secs_f64()
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if reopen_attempt == 0 {
+                            if let Some(a) = &app {
+                                crate::diag(
+                                    a,
+                                    format!("[replay] audio: {label}: reopen failed ({e}) — retrying until it's back"),
+                                );
+                            }
+                        }
+                        reopen_attempt += 1;
+                        reopen_at = Instant::now() + reopen_backoff(reopen_attempt);
+                    }
+                }
+            }
+
             thread::sleep(Duration::from_millis(5));
         }
 
@@ -923,10 +1070,44 @@ mod windows_impl {
         if mf_started {
             crate::replay::encoder::windows_impl::mf_shutdown();
         }
-        unsafe {
-            let _ = audio_client.Stop();
-            CoUninitialize();
+        if let Some((client, capture)) = stream.take() {
+            let _ = unsafe { client.Stop() };
+            drop(capture);
+            drop(client);
         }
+        unsafe { CoUninitialize() };
+    }
+
+    fn init_source(
+        source: &CaptureSource,
+    ) -> Result<(IAudioClient, IAudioCaptureClient, AudioFormat), String> {
+        match source {
+            CaptureSource::Device(id) => init_capture(id.clone(), EndpointKind::Render),
+            CaptureSource::InputDevice(id) => init_capture(id.clone(), EndpointKind::Capture),
+            CaptureSource::Process(pid) => init_process_capture(*pid),
+        }
+    }
+
+    /// Open `source` again after its stream was lost — in `format`, the one
+    /// the ring and encoder hold, or not at all — and start it.
+    fn reopen(
+        source: &CaptureSource,
+        format: &AudioFormat,
+    ) -> Result<(IAudioClient, IAudioCaptureClient), String> {
+        let (client, capture, got) = init_source(source)?;
+        if !same_pcm(&got, format) {
+            return Err(format!(
+                "came back as {} Hz {} ch {}-bit, not {} Hz {} ch {}-bit",
+                got.sample_rate,
+                got.channels,
+                got.bits_per_sample,
+                format.sample_rate,
+                format.channels,
+                format.bits_per_sample
+            ));
+        }
+        unsafe { client.Start() }.map_err(|e| format!("Start: {e}"))?;
+        Ok((client, capture))
     }
 
     fn init_capture(

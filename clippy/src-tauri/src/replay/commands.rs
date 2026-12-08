@@ -129,12 +129,28 @@ pub fn replay_start(
         max_concurrent_workers: max_concurrent_workers.unwrap_or(3).clamp(1, 10),
     };
 
+    // Device tracks run for the whole session, shared by every game's
+    // worker. Started first so a worker spawned right away finds them.
+    #[cfg(windows)]
+    {
+        let set = super::devices::DeviceSet::start(&settings, Some(app.clone()));
+        *state.devices.lock().map_err(|e| e.to_string())? = Some(Arc::new(set));
+    }
+
     let coord = coordinator::Coordinator::start(
         settings.clone(),
         mode,
         Arc::clone(&state.allowlist),
         app.clone(),
-    )?;
+    );
+    let coord = match coord {
+        Ok(c) => c,
+        Err(e) => {
+            #[cfg(windows)]
+            super::stop_session_audio(&state);
+            return Err(e);
+        }
+    };
     *guard = Some(coord);
 
     // App channels run for the whole session, alongside whichever game
@@ -281,7 +297,7 @@ pub fn replay_stop(
 ) -> Result<(), String> {
     let mut guard = state.coord.lock().map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    super::stop_channels(&state);
+    super::stop_session_audio(&state);
     if let Some(c) = guard.take() {
         c.stop()?;
         crate::diag(&app, "[replay] replay_stop invoked");

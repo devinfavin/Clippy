@@ -302,6 +302,21 @@ fn main() {
         ),
     );
 
+    // 10d. The session's device tracks: the default output recorded once
+    //      and read by two games' workers on their own clocks, as two
+    //      tracked games' saves do. Optional for the same reason as 10.
+    let r = run("device_set_shared", false, pretty, check_device_set);
+    tally(
+        false,
+        r,
+        (
+            &mut required_total,
+            &mut required_passed,
+            &mut optional_total,
+            &mut optional_passed,
+        ),
+    );
+
     // 9b. Capture format per device: every endpoint should deliver the
     //     48 kHz stereo 16-bit the replay ring and AAC encoder expect.
     //     Optional — an endpoint that refuses conversion still records in
@@ -1479,6 +1494,79 @@ fn check_app_channel() -> Result<String, String> {
         f.sample_rate,
         f.channels,
         tone_secs * 1e3
+    ))
+}
+
+#[cfg(windows)]
+fn check_device_set() -> Result<String, String> {
+    use clippy_lib::replay::devices::DeviceSet;
+    use clippy_lib::replay::ReplaySettings;
+    use std::time::Duration;
+
+    let out = clippy_lib::replay::audio::enumerate_render_devices()
+        .into_iter()
+        .find(|d| d.is_default)
+        .ok_or("no default output device")?;
+    let settings = ReplaySettings {
+        duration_secs: 30,
+        audio_device_ids: vec![out.id.clone()],
+        audio_device_names: vec!["Self-test".into()],
+        audio_device_os_names: vec![out.name.clone()],
+        ..ReplaySettings::default()
+    };
+    // Game A's worker spawned as the buffer started; game B's a bit later.
+    let game_a = Instant::now();
+    let set = DeviceSet::start(&settings, None);
+    set.wait_ready(Duration::from_secs(5));
+    let tracks = set.tracks();
+    if tracks.len() != 1 {
+        return Err(format!(
+            "{} track(s) opened for 1 selected device",
+            tracks.len()
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let game_b = Instant::now();
+
+    let tone = ToneOut::start(440.0, 0.01)?;
+    std::thread::sleep(Duration::from_millis(1200));
+    drop(tone);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let a = tracks[0].snapshot(game_a)?;
+    let b = tracks[0].snapshot(game_b)?;
+    if a.is_empty() {
+        return Err(format!(
+            "played a tone on \"{}\" but its device track recorded nothing",
+            out.name
+        ));
+    }
+    // Anything else playing may add frames between the two reads. Every
+    // frame game A got, game B got too — `shift` lower, B's clock having
+    // started later.
+    let shift = (game_b - game_a).as_nanos() as i64 / 100;
+    if b.len() < a.len() {
+        return Err(format!(
+            "game B's save got {} frames, game A's {}",
+            b.len(),
+            a.len()
+        ));
+    }
+    if let Some(i) = a
+        .iter()
+        .zip(&b)
+        .position(|(x, y)| x.data != y.data || (x.pts - shift - y.pts).abs() > 1)
+    {
+        return Err(format!(
+            "frame #{i} differs between the two games' saves (pts {} vs {}, shift {shift})",
+            a[i].pts, b[i].pts
+        ));
+    }
+    Ok(format!(
+        "\"{}\": {} AAC frames, the same for both games, {:.0} ms apart on their clocks",
+        out.name,
+        a.len(),
+        shift as f64 / 1e4
     ))
 }
 

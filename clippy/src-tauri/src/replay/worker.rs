@@ -328,56 +328,6 @@ fn trim_buffer(buffer: &mut VecDeque<VideoPacket>, duration_pts: i64, max_bytes:
     }
 }
 
-/// The device a resolved saved selection should capture, as `(index into the
-/// saved lists, endpoint ID)` — logging remaps and skips. `None` for devices
-/// that aren't connected or duplicate one already being captured.
-#[cfg(windows)]
-fn usable_device(
-    app: &tauri::AppHandle,
-    res: &super::audio::DeviceResolution,
-    names: &[String],
-    kind: &str,
-) -> Option<(usize, String)> {
-    use super::audio::DeviceResolution as R;
-    let label = |index: usize, id: &str| match names.get(index).filter(|n| !n.is_empty()) {
-        Some(n) => format!("\"{n}\" ({id})"),
-        None => format!("{kind} {id}"),
-    };
-    match res {
-        R::Present { index, id } => Some((*index, id.clone())),
-        R::Remapped { index, from, to } => {
-            crate::diag(
-                app,
-                format!(
-                    "[replay] audio: {} is back under a new device ID {to} — capturing it there",
-                    label(*index, from)
-                ),
-            );
-            Some((*index, to.clone()))
-        }
-        R::Duplicate { index, id, of } => {
-            crate::diag(
-                app,
-                format!(
-                    "[replay] audio: {} is the same device as {of}, already captured — skipping",
-                    label(*index, id)
-                ),
-            );
-            None
-        }
-        R::Missing { index, id } => {
-            crate::diag(
-                app,
-                format!(
-                    "[replay] audio: {} is not connected — skipping (remove it in Settings → Replay if it's gone for good)",
-                    label(*index, id)
-                ),
-            );
-            None
-        }
-    }
-}
-
 /// Wall-clock frame pacing. Time since the shared epoch is cut into fixed
 /// `frame_duration_pts` slots; returns the slot to submit a frame in, or
 /// `None` while the current slot is already filled (`slot < next_slot`).
@@ -760,109 +710,21 @@ fn run_worker(
     // Whether the game itself is being recorded (by the mix or on its own).
     let game_recorded = game_pid.is_some() && (game_mix.is_some() || !audio_handles.is_empty());
 
-    // Saved selections are resolved against what's connected now: endpoint
-    // IDs change when virtual-device drivers reinstall, so a missing ID is
-    // re-found by its saved Windows name (see `audio::resolve_saved_devices`).
-    let outputs = super::audio::resolve_saved_devices(
-        &settings.audio_device_ids,
-        &settings.audio_device_os_names,
-        &super::audio::enumerate_render_devices(),
-    );
-    for res in &outputs {
-        let Some((i, device_id)) = usable_device(&app, res, &settings.audio_device_names, "device")
-        else {
-            continue;
-        };
-        match super::audio::AudioCaptureHandle::start(
-            Some(device_id.clone()),
-            epoch,
-            settings.duration_secs,
-            Some(app.clone()),
-        ) {
-            Ok(h) => {
-                // User-provided friendly name (empty string means "default").
-                let name = settings
-                    .audio_device_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_default();
-                audio_handles.push((h, name, device_id.clone()));
-            }
-            // Surface per-device init failures so "I selected 5, only got 4"
-            // isn't silent. Includes friendly name (when available) so the
-            // user can match the error back to the row in Settings.
-            Err(e) => {
-                let name = settings
-                    .audio_device_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_default();
-                let label = if name.is_empty() {
-                    format!("device {device_id}")
-                } else {
-                    format!("\"{name}\" ({device_id})")
-                };
-                crate::diag(
-                    &app,
-                    format!("[replay] audio: init FAILED for {label}: {e}"),
-                );
-            }
-        }
-    }
+    // Output devices and mics are the session's, shared by every worker
+    // (see `devices`). Waited on briefly so a worker spawned as the buffer
+    // starts knows whether any opened before choosing a fallback.
+    let shared_device_tracks = {
+        use tauri::Manager;
+        let set = app
+            .try_state::<super::ReplayState>()
+            .and_then(|rs| rs.devices.lock().ok().and_then(|g| g.clone()));
+        set.map_or(0, |d| {
+            d.wait_ready(Duration::from_secs(3));
+            d.tracks().len()
+        })
+    };
 
-    // Microphones / line-ins (eCapture endpoints). Same per-track model as
-    // render-loopback above — each becomes its own MP4 audio stream. Distinct
-    // start path so the WASAPI client is opened without the loopback flag;
-    // opening Sonar's virtual "Microphone" render endpoint as loopback (what
-    // the old code did) returned silence.
-    let inputs = super::audio::resolve_saved_devices(
-        &settings.audio_input_device_ids,
-        &settings.audio_input_device_os_names,
-        &super::audio::enumerate_capture_devices(),
-    );
-    for res in &inputs {
-        let Some((i, device_id)) = usable_device(
-            &app,
-            res,
-            &settings.audio_input_device_names,
-            "input device",
-        ) else {
-            continue;
-        };
-        match super::audio::AudioCaptureHandle::start_input(
-            Some(device_id.clone()),
-            epoch,
-            settings.duration_secs,
-            Some(app.clone()),
-        ) {
-            Ok(h) => {
-                let name = settings
-                    .audio_input_device_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_default();
-                audio_handles.push((h, name, device_id.clone()));
-            }
-            Err(e) => {
-                let name = settings
-                    .audio_input_device_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_default();
-                let label = if name.is_empty() {
-                    format!("input device {device_id}")
-                } else {
-                    format!("\"{name}\" ({device_id})")
-                };
-                crate::diag(
-                    &app,
-                    format!("[replay] audio: input init FAILED for {label}: {e}"),
-                );
-            }
-        }
-    }
-
-    if audio_handles.is_empty() && !game_recorded {
+    if audio_handles.is_empty() && shared_device_tracks == 0 && !game_recorded {
         match super::audio::AudioCaptureHandle::start(
             None,
             epoch,
@@ -883,8 +745,9 @@ fn run_worker(
     crate::diag(
         &app,
         format!(
-            "[replay] audio: {} track(s) initialised (process_loopback_requested={})",
+            "[replay] audio: {} track(s) initialised + {} shared device track(s) (process_loopback_requested={})",
             audio_handles.len() + game_mix.is_some() as usize,
+            shared_device_tracks,
             settings.use_process_loopback
         ),
     );
@@ -1136,13 +999,45 @@ fn run_worker(
                                 }
                             }
                             for (handle, name, device_id) in handles_for_thread.iter() {
-                                if let Ok(packets) = handle.snapshot() {
-                                    audio_tracks.push(AudioTrackSnapshot {
+                                match handle.snapshot() {
+                                    Ok(packets) => audio_tracks.push(AudioTrackSnapshot {
                                         format: handle.format().clone(),
                                         packets,
                                         name: name.clone(),
                                         device_id: device_id.clone(),
-                                    });
+                                    }),
+                                    Err(e) => crate::diag(
+                                        &app_for_snap,
+                                        format!("[replay] track \"{name}\" left out: {e}"),
+                                    ),
+                                }
+                            }
+                            // The session's device tracks, on this worker's
+                            // clock — the same for every game's clips.
+                            let devices = app_for_snap
+                                .try_state::<super::ReplayState>()
+                                .and_then(|rs| {
+                                    rs.devices
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.as_ref().map(|d| d.tracks()))
+                                })
+                                .unwrap_or_default();
+                            for d in devices {
+                                match d.snapshot(epoch) {
+                                    Ok(packets) => audio_tracks.push(AudioTrackSnapshot {
+                                        format: d.format().clone(),
+                                        packets,
+                                        name: d.name.clone(),
+                                        device_id: d.device_id.clone(),
+                                    }),
+                                    Err(e) => crate::diag(
+                                        &app_for_snap,
+                                        format!(
+                                            "[replay] device \"{}\" left out: {e}",
+                                            d.device_id
+                                        ),
+                                    ),
                                 }
                             }
                             // App channels are session-wide; rebase them onto

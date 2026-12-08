@@ -162,7 +162,7 @@ impl ChannelCapture {
 }
 
 /// What to add to a PTS on `from`'s clock to put it on `to`'s (100 ns).
-fn rebase_100ns(from: Instant, to: Instant) -> i64 {
+pub(super) fn rebase_100ns(from: Instant, to: Instant) -> i64 {
     if from >= to {
         (from - to).as_nanos() as i64 / 100
     } else {
