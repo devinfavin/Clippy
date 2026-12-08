@@ -7,13 +7,18 @@ pub(crate) fn basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// Truncate a string to `max` bytes for log entries, appending "…" if cut.
+/// Truncate a string to at most `max` bytes for log entries, appending "…" if
+/// cut. The cut backs up to a character boundary: ffmpeg's stderr quotes file
+/// names, and slicing through a multi-byte character panics.
 pub(crate) fn trunc(s: &str, max: usize) -> String {
     if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max])
+        return s.to_string();
     }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 /// Escape a path for ffmpeg's concat-demuxer text format ("file '...'").
@@ -25,4 +30,19 @@ pub(crate) fn escape_concat_path(p: &str) -> Result<String, String> {
         return Err("path contains newline/CR characters".into());
     }
     Ok(p.replace('\\', "/").replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trunc_never_splits_a_character() {
+        assert_eq!(trunc("short", 10), "short");
+        assert_eq!(trunc("abcdef", 3), "abc…");
+        // "é" is two bytes: a cut at byte 2 lands inside it.
+        assert_eq!(trunc("aéb", 2), "a…");
+        assert_eq!(trunc("日本語のファイル.mp4", 4), "日…");
+        assert_eq!(trunc("日本", 0), "…");
+    }
 }
