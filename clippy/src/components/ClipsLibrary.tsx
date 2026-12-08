@@ -436,7 +436,11 @@ function ListView(props: {
 }) {
   const [sort, setSort] = useState<Sort>({ key: "saved", desc: true });
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const anchor = useRef<number | null>(null);
+  // Where a shift-click's range starts: the last row clicked, by path. A
+  // row number went stale whenever the list changed under it — a re-sort, a
+  // filter, a replay saved while the library was open — and the range then
+  // took in rows the user never pointed at, one click away from Recycle.
+  const anchor = useRef<string | null>(null);
 
   // Lengths known so far; a length sort puts the rest last until re-sorted.
   const rows = useMemo(
@@ -448,13 +452,15 @@ function ListView(props: {
 
   const toggle = (index: number, on: boolean, range: boolean) => {
     const next = new Set(selected);
-    const from = range && anchor.current != null ? Math.min(anchor.current, index) : index;
-    const to = range && anchor.current != null ? Math.max(anchor.current, index) : index;
+    // The anchor row as the list stands now; gone from it, there is no range.
+    const anchorIndex = range ? rows.findIndex((c) => c.path === anchor.current) : -1;
+    const from = anchorIndex >= 0 ? Math.min(anchorIndex, index) : index;
+    const to = anchorIndex >= 0 ? Math.max(anchorIndex, index) : index;
     for (let i = from; i <= to; i++) {
       if (on) next.add(rows[i].path);
       else next.delete(rows[i].path);
     }
-    anchor.current = index;
+    anchor.current = rows[index].path;
     setSelected(next);
   };
   const clear = () => setSelected(new Set());

@@ -158,6 +158,23 @@ describe("ClipsLibrary — list", () => {
     expect(screen.queryByRole("region", { name: "Selected clips" })).toBeNull();
   });
 
+  it("shift-selects from the row that was clicked, wherever a re-sort moved it", () => {
+    render(<Harness />);
+    toList();
+    const boxes = () => screen.getAllByRole("checkbox", { name: /^Select (?!all)/ });
+    // Newest first: Today's clip is row 1. Tick it.
+    fireEvent.click(boxes()[0]);
+    // Smallest first: Deadlock, Raid kill, Today's — the ticked row is now last.
+    fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Size/ }));
+    expect(rowNames()[2]).toMatch(/^Today/);
+    // Shift-click the row above it: those two, not rows 1-2 of the new order.
+    fireEvent.click(boxes()[1], { shiftKey: true });
+    const bar = screen.getByRole("region", { name: "Selected clips" });
+    expect(within(bar).getByText(/2 selected/)).toBeInTheDocument();
+    expect(boxes().map((b) => (b as HTMLInputElement).checked)).toEqual([false, true, true]);
+  });
+
   it("opens a clip from its row", () => {
     const onLoadPath = vi.fn();
     render(<Harness onLoadPath={onLoadPath} />);
