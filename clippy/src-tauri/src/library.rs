@@ -83,16 +83,12 @@ pub async fn library_clip_meta(
         (m.v == META_VERSION).then_some(m)
     };
     let mut meta = cached();
-    if meta.is_none() {
+    if meta.is_none() || !thumb.exists() {
         let _slot = thumb_slots().acquire().await.map_err(|e| e.to_string())?;
         // Another request may have made it while this one waited.
         meta = cached();
         if meta.is_none() {
             let (duration_secs, audio_tracks) = probe_clip(Path::new(&path)).await;
-            // Replays end on the moment that was saved, so take a frame
-            // three-quarters in rather than the usual first-third.
-            let at = duration_secs.map_or(1.0, |d| d * 0.75);
-            make_thumb(Path::new(&path), at, &thumb).await;
             let fresh = CachedMeta {
                 v: META_VERSION,
                 duration_secs,
@@ -102,6 +98,17 @@ pub async fn library_clip_meta(
                 let _ = std::fs::write(&info, json);
             }
             meta = Some(fresh);
+        }
+        // Checked apart from the cached length, so a frame that couldn't be
+        // made once (the file still busy, say) is tried again, not never.
+        if !thumb.exists() {
+            // Replays end on the moment that was saved, so take a frame
+            // three-quarters in rather than the usual first-third.
+            let at = meta
+                .as_ref()
+                .and_then(|m| m.duration_secs)
+                .map_or(1.0, |d| d * 0.75);
+            make_thumb(Path::new(&path), at, &thumb).await;
         }
     }
     let meta = meta.unwrap_or_default();
