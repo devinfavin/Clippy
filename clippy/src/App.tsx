@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
-  cropsEqual,
   newRegionId,
   regionDisplayName,
   resolveRegionColor,
@@ -22,6 +21,7 @@ import {
   type TrackNameOverrides,
   type VideoInfo,
 } from "./types";
+import { regionMixPayload, stitchBlock, STITCH_BLOCK_MESSAGE } from "./stitch-rules";
 import { fmtTime } from "./formatters";
 import { logDiag, logErr } from "./logErr";
 import { loadExportPrefs, saveExportPrefs } from "./export-prefs";
@@ -1215,28 +1215,20 @@ function Editor() {
     // single-clip exports).
     const defaultMixPayload = mixToPayload(trackMix);
 
-    // Backend RegionExport — includes the region's own mix (or null fallback).
+    // Backend RegionExport — with the region's effective mix spelled out.
     const toRegionExport = (c: { inSecs: number; outSecs: number; crop?: Crop; speed?: number; mix?: TrackMix }) => ({
       in_secs: c.inSecs,
       out_secs: c.outSecs,
       crop: c.crop ?? null,
       speed: c.speed ?? null,
-      mix: mixToPayload(c.mix),
+      mix: regionMixPayload(c.mix, trackMix, totalTracks),
     });
 
     if (isStitched) {
-      // Stitched + non-audio needs uniform crop (different output dims would
-      // require visible scale+pad). Stitched + sized OR stitched + GIF + audio
-      // additionally need uniform speed (single-pass paths).
-      const firstCrop = clips[0].crop;
-      const allCropMatch = clips.every((c) => cropsEqual(c.crop, firstCrop));
-      const allSpeedMatch = clips.every((c) => (c.speed ?? 1) === (clips[0].speed ?? 1));
-      if (!isAudio && !allCropMatch) {
-        setNotice("Stitched export needs every region to have the same crop. Set one in the Crop tab and choose Apply to all.");
-        return;
-      }
-      if ((sized || isAudio) && !allSpeedMatch) {
-        setNotice("Size-targeted or audio stitched export needs uniform speed across regions.");
+      // The dialog blocks on the same rules; quick export gets here without it.
+      const block = stitchBlock(clips, { format: exportFormat, sized, trackMix, totalTracks });
+      if (block) {
+        setNotice(STITCH_BLOCK_MESSAGE[block]);
         return;
       }
 
@@ -2448,6 +2440,8 @@ function Editor() {
           sourceWidth={info?.width ?? 0}
           sourceHeight={info?.height ?? 0}
           sourceBitrateBps={info?.bit_rate_bps ?? null}
+          trackMix={trackMix}
+          totalTracks={info?.audio_tracks.length ?? 0}
           onCancel={() => setExportOpen(false)}
           onConfirm={() => void runExport(false)}
         />

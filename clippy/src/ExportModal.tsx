@@ -11,7 +11,9 @@ import {
   type ExportMode,
   type GifResolution,
   type SizeLimit,
+  type TrackMix,
 } from "./types";
+import { stitchBlock, STITCH_BLOCK_MESSAGE } from "./stitch-rules";
 import { SettingsLabel, Toggle } from "./settings/primitives";
 
 /**
@@ -61,7 +63,10 @@ function Segmented<T>(props: {
 }
 
 export function ExportModal(props: {
-  clips: Array<{ inSecs: number; outSecs: number; crop?: Crop; speed?: number }>;
+  clips: Array<{ inSecs: number; outSecs: number; crop?: Crop; speed?: number; mix?: TrackMix }>;
+  /** The clip-wide audio mix, under any region's own. */
+  trackMix: TrackMix;
+  totalTracks: number;
   mode: ExportMode;
   setMode: (m: ExportMode) => void;
   size: SizeLimit;
@@ -109,13 +114,16 @@ export function ExportModal(props: {
     !isAudio &&
     props.clips.length > 1 &&
     props.clips.some((c) => !cropsEqual(c.crop, props.clips[0].crop));
-  // Sized stitched + GIF stitched also require uniform speed (single-pass paths).
-  const speedMismatch =
-    props.clips.length > 1 &&
-    props.clips.some((c) => (c.speed ?? 1) !== (props.clips[0].speed ?? 1));
-  const sizedStitchBlocked = isStitch && props.size.kind === "mb" && (cropMismatch || speedMismatch);
-  const cropStitchBlocked = isStitch && cropMismatch && !isAudio;
-  const stitchBlocked = sizedStitchBlocked || cropStitchBlocked;
+  // Why these regions can't be stitched in this format, if they can't.
+  const block = isStitch
+    ? stitchBlock(props.clips, {
+        format: props.format,
+        sized: props.size.kind === "mb",
+        trackMix: props.trackMix,
+        totalTracks: props.totalTracks,
+      })
+    : null;
+  const stitchBlocked = block != null;
   const anyCropped = !isAudio && props.clips.some((c) => !!c.crop);
   const anySpeedAdjusted = props.clips.some((c) => (c.speed ?? 1) !== 1);
 
@@ -314,11 +322,8 @@ export function ExportModal(props: {
                 ⚠ GIFs over ~10 s get huge fast. Consider trimming or splitting.
               </div>
             )}
-            {sizedStitchBlocked && (
-              <div className="estimate-warning">
-                ⚠ Size-targeted stitch needs every region to share the same crop
-                and speed.
-              </div>
+            {block && block !== "crop" && (
+              <div className="estimate-warning">⚠ {STITCH_BLOCK_MESSAGE[block]}</div>
             )}
             {!isStitch && props.clips.length > 1 && (
               <ul className="estimate-per-clip">
