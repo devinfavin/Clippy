@@ -23,6 +23,7 @@ type StoragePruneResult = {
   freed_bytes: number;
   removed_count: number;
   removed_paths: string[];
+  failed_count: number;
   dry_run: boolean;
 };
 
@@ -111,7 +112,8 @@ export function StorageSettingsTab() {
   // A cap / unkept change. Ask the backend what the new policy would delete
   // first: nothing → it takes effect; something → it waits on the prompt,
   // because the user shouldn't lose clips to a setting change they didn't
-  // explicitly agree to.
+  // explicitly agree to. Whichever way, cleanup only ever touches replays
+  // Clippy saved, and moves them to the Recycle Bin.
   const requestPolicy = async (nextCapGb: number, nextUnkept: number) => {
     const seq = ++requestSeq.current;
     setPolicyError(null);
@@ -148,7 +150,14 @@ export function StorageSettingsTab() {
     const args = policyArgs(confirm.capGb, confirm.unkeptDays);
     setBusy("prune");
     try {
-      if (args) await invoke<StoragePruneResult>("storage_prune", { ...args, dryRun: false });
+      if (args) {
+        const done = await invoke<StoragePruneResult>("storage_prune", { ...args, dryRun: false });
+        if (done.failed_count > 0) {
+          setPolicyError(
+            `${done.failed_count} replay${done.failed_count === 1 ? "" : "s"} couldn't be moved to the Recycle Bin and ${done.failed_count === 1 ? "was" : "were"} left in place.`,
+          );
+        }
+      }
       applyPolicy(confirm.capGb, confirm.unkeptDays);
     } catch (e) {
       setPolicyError(`Cleanup failed: ${e}`);
@@ -240,7 +249,7 @@ export function StorageSettingsTab() {
         <h3 className="settings-tab-pane-title">Storage</h3>
         <p className="settings-tab-pane-blurb">
           Where Clippy saves your replays and exports, and how much disk it's using. Cap +
-          auto-cleanup let you keep things tidy without thinking about it.
+          auto-cleanup can keep things tidy for you; both are off until you turn them on.
         </p>
       </header>
 
@@ -369,7 +378,7 @@ export function StorageSettingsTab() {
             subtitle={
               shownCapGb === 0
                 ? "Off — Clippy won't trim saved replays automatically."
-                : "When usage hits the cap, oldest replays are pruned first."
+                : "Past the cap, the oldest replays you haven't opened or starred go to the Recycle Bin."
             }
           >
             <Stepper
@@ -384,7 +393,7 @@ export function StorageSettingsTab() {
           </SettingsRow>
           <SettingsRow
             title="Delete unkept replays after"
-            subtitle="Only applies to clips you never opened in the editor."
+            subtitle="Only replays you never opened or starred. They go to the Recycle Bin."
           >
             <SelectField
               value={shownUnkeptDays}
@@ -405,11 +414,13 @@ export function StorageSettingsTab() {
         <div className="storage-prune-confirm">
           <div className="storage-prune-confirm-body">
             <div className="storage-prune-confirm-title">
-              Delete {confirm.dry.removed_count} replay{confirm.dry.removed_count === 1 ? "" : "s"}?
+              Move {confirm.dry.removed_count} replay{confirm.dry.removed_count === 1 ? "" : "s"} to
+              the Recycle Bin?
             </div>
             <div className="storage-prune-confirm-sub">
-              This will free <strong>{fmtBytes(confirm.dry.freed_bytes)}</strong>.
-              Oldest files go first; anything you've opened in the editor is kept.
+              That's <strong>{fmtBytes(confirm.dry.freed_bytes)}</strong> of replays Clippy saved,
+              oldest first. Starred clips, anything you've opened in the editor, and videos
+              Clippy didn't save are kept.
             </div>
             <div className="storage-prune-confirm-actions">
               <button
@@ -424,7 +435,7 @@ export function StorageSettingsTab() {
                 onClick={confirmPrune}
                 disabled={busy === "prune"}
               >
-                {busy === "prune" ? "Deleting…" : "Delete"}
+                {busy === "prune" ? "Moving…" : "Move to Recycle Bin"}
               </button>
             </div>
           </div>

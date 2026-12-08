@@ -33,6 +33,7 @@ beforeEach(() => {
           freed_bytes: wouldRemove * GB,
           removed_count: wouldRemove,
           removed_paths: [],
+          failed_count: 0,
           dry_run: a.dryRun,
         };
       }
@@ -42,6 +43,7 @@ beforeEach(() => {
   });
 });
 
+const PROMPT = /Move 3 replays to\s+the Recycle Bin\?/;
 const realPrunes = () => prunes.filter((p) => !p.dryRun);
 
 describe("StorageSettingsTab — cleanup policy", () => {
@@ -55,12 +57,12 @@ describe("StorageSettingsTab — cleanup policy", () => {
   it("Cancel leaves the policy off, so the next launch deletes nothing", async () => {
     render(<StorageSettingsTab />);
     fireEvent.click(screen.getByLabelText("Increase"));
-    await screen.findByText("Delete 3 replays?");
+    await screen.findByText(PROMPT);
     // The declined value must not be what the startup prune reads.
     expect(localStorage.getItem(LS.capGb)).toBe("0");
 
     fireEvent.click(screen.getByText("Cancel"));
-    expect(screen.queryByText("Delete 3 replays?")).not.toBeInTheDocument();
+    expect(screen.queryByText(PROMPT)).not.toBeInTheDocument();
     expect(screen.getByText("Off")).toBeInTheDocument();
     expect(localStorage.getItem(LS.capGb)).toBe("0");
     expect(realPrunes()).toEqual([]);
@@ -69,12 +71,12 @@ describe("StorageSettingsTab — cleanup policy", () => {
   it("Delete applies the policy and runs it", async () => {
     render(<StorageSettingsTab />);
     fireEvent.click(screen.getByLabelText("Increase"));
-    await screen.findByText("Delete 3 replays?");
-    fireEvent.click(screen.getByText("Delete"));
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByText("Move to Recycle Bin"));
 
     await waitFor(() => expect(localStorage.getItem(LS.capGb)).toBe("50"));
     expect(realPrunes()).toEqual([{ capBytes: 50 * GB, unkeptMaxDays: null, dryRun: false }]);
-    expect(screen.queryByText("Delete 3 replays?")).not.toBeInTheDocument();
+    expect(screen.queryByText(PROMPT)).not.toBeInTheDocument();
   });
 
   it("a policy that deletes nothing takes effect without a prompt", async () => {
@@ -84,7 +86,7 @@ describe("StorageSettingsTab — cleanup policy", () => {
       target: { value: "30" },
     });
     await waitFor(() => expect(localStorage.getItem(LS.unkeptDays)).toBe("30"));
-    expect(screen.queryByText(/^Delete \d+ replay/)).not.toBeInTheDocument();
+    expect(screen.queryByText(PROMPT)).not.toBeInTheDocument();
     expect(realPrunes()).toEqual([]);
   });
 
@@ -93,7 +95,7 @@ describe("StorageSettingsTab — cleanup policy", () => {
     fireEvent.change(screen.getByLabelText("Delete unkept replays after"), {
       target: { value: "7" },
     });
-    await screen.findByText("Delete 3 replays?");
+    await screen.findByText(PROMPT);
     fireEvent.click(screen.getByText("Cancel"));
     expect(localStorage.getItem(LS.unkeptDays)).toBe("0");
     expect(screen.getByLabelText("Delete unkept replays after")).toHaveValue("0");

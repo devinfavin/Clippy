@@ -11,8 +11,8 @@ use tauri::{AppHandle, State};
 use tokio::sync::Semaphore;
 
 use crate::storage::{
-    clip_games_path, index_key, opened_index_path, read_clip_games, read_index, replay_game,
-    starred_index_path, write_clip_games, write_index,
+    clip_games_path, index_key, is_replay_name, opened_index_path, read_clip_games, read_index,
+    replay_game, saved_index_path, starred_index_path, write_clip_games, write_index,
 };
 
 /// CREATE_NO_WINDOW: ffmpeg/ffprobe are console programs; without this each
@@ -261,6 +261,19 @@ pub fn library_rename(app: AppHandle, path: String, name: String) -> Result<Stri
             let _ = write_index(&idx, &set);
         }
     }
+    // A replay stays Clippy's under its new name (cleanup goes by this once
+    // the name no longer says so).
+    if let Ok(idx) = saved_index_path(&app) {
+        let mut set = read_index(&idx);
+        let was_saved = set.remove(&old_key);
+        let named_like_one = src
+            .file_name()
+            .is_some_and(|n| is_replay_name(&n.to_string_lossy()));
+        if was_saved || named_like_one {
+            set.insert(new_key.clone());
+            let _ = write_index(&idx, &set);
+        }
+    }
     // Keep it in its game's group: remember the game its old name carried
     // (or an earlier rename recorded), unless the new name says it again.
     if let Ok(games_path) = clip_games_path(&app) {
@@ -288,9 +301,13 @@ pub fn library_trash(app: AppHandle, path: String) -> Result<(), String> {
     check_clip(&app, &path)?;
     let key = index_key(Path::new(&path));
     recycle(Path::new(&path))?;
-    for idx in [opened_index_path(&app), starred_index_path(&app)]
-        .into_iter()
-        .flatten()
+    for idx in [
+        opened_index_path(&app),
+        starred_index_path(&app),
+        saved_index_path(&app),
+    ]
+    .into_iter()
+    .flatten()
     {
         let mut set = read_index(&idx);
         if set.remove(&key) {
@@ -306,20 +323,31 @@ pub fn library_trash(app: AppHandle, path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Move a file to the Recycle Bin. Also what automatic cleanup uses
+/// (storage::storage_prune), so a clip it took can be restored.
+///
+/// FOF_WANTNUKEWARNING: when the bin can't take the file (it's over the
+/// bin's quota, or the volume has none) the shell would otherwise delete it
+/// for good and report success. With the flag Windows asks first; "No"
+/// comes back as an aborted operation and the file stays.
 #[cfg(windows)]
-fn recycle(path: &Path) -> Result<(), String> {
+pub(crate) fn recycle(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
     };
     // A double-NUL-terminated list of plain (not \\?\-prefixed) paths.
     let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        fFlags: (FOF_ALLOWUNDO.0
+            | FOF_NOCONFIRMATION.0
+            | FOF_SILENT.0
+            | FOF_NOERRORUI.0
+            | FOF_WANTNUKEWARNING.0) as u16,
         ..Default::default()
     };
     let r = unsafe { SHFileOperationW(&mut op) };
@@ -332,7 +360,7 @@ fn recycle(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn recycle(path: &Path) -> Result<(), String> {
+pub(crate) fn recycle(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 

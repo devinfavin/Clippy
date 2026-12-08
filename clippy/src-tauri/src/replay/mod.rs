@@ -800,6 +800,9 @@ pub(super) async fn finish_save(
         );
     }
 
+    // Record it as Clippy's own, which is what automatic cleanup goes by.
+    crate::storage::mark_saved(app, &out);
+
     let out_path = out.to_string_lossy().into_owned();
     let size_mb = std::fs::metadata(&out)
         .map(|m| m.len() as f64 / (1024.0 * 1024.0))

@@ -224,11 +224,12 @@ pub(crate) fn write_clip_games(path: &Path, games: &HashMap<String, String>) -> 
     std::fs::rename(&tmp, path).map_err(|e| format!("rename clip games: {e}"))
 }
 
-/// The game in a Clippy replay file name,
-/// `Clippy_Replay_<Game_Title>_<YYYY-MM-DD_HH-MM-SS>.<ext>` (see
-/// replay::save_active). None for other names, or a replay saved without a
-/// window title.
-pub(crate) fn replay_game(name: &str) -> Option<String> {
+/// The `<Game_Title>` part of a Clippy replay file name,
+/// `Clippy_Replay_[<Game_Title>_]<YYYY-MM-DD_HH-MM-SS>.<ext>` (see
+/// replay::finish_save): `Some("")` for a replay saved without a window
+/// title, None for any other name. The whole name has to match — an export
+/// named after its source (`Clippy_Replay_…_05-14-08 (2).mp4`) doesn't.
+fn replay_name_title(name: &str) -> Option<&str> {
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let rest = stem.strip_prefix("Clippy_Replay_")?;
     const STAMP: usize = "2026-12-07_05-14-08".len();
@@ -243,8 +244,60 @@ pub(crate) fn replay_game(name: &str) -> Option<String> {
         13 | 16 => c == '-',
         _ => c.is_ascii_digit(),
     });
-    let title = head.strip_suffix('_')?;
-    (stamp_ok && !title.is_empty()).then(|| title.replace('_', " "))
+    if !stamp_ok {
+        return None;
+    }
+    if head.is_empty() {
+        return Some("");
+    }
+    head.strip_suffix('_')
+}
+
+/// The game in a Clippy replay file name. None for other names, or a replay
+/// saved without a window title.
+pub(crate) fn replay_game(name: &str) -> Option<String> {
+    replay_name_title(name)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.replace('_', " "))
+}
+
+/// Whether `name` is the name Clippy gives a replay it saves.
+pub(crate) fn is_replay_name(name: &str) -> bool {
+    replay_name_title(name).is_some()
+}
+
+/// Clips Clippy saved itself — same format as the opened index. Automatic
+/// cleanup only ever removes these: a save folder shared with another
+/// recorder, or pointed at an existing video folder, holds files that
+/// aren't Clippy's to delete.
+pub(crate) fn saved_index_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("saved-replays.json"))
+}
+
+/// Record a replay Clippy just wrote, so cleanup still knows it's Clippy's
+/// after a rename. Best-effort: a clip that keeps the name it was saved
+/// under is recognised by that name anyway.
+pub(crate) fn mark_saved(app: &AppHandle, path: &Path) {
+    let Ok(idx_path) = saved_index_path(app) else {
+        return;
+    };
+    let mut set = read_index(&idx_path);
+    if set.insert(index_key(path)) {
+        let _ = write_index(&idx_path, &set);
+    }
+}
+
+/// Whether automatic cleanup may remove this file: Clippy saved it (the
+/// saved index), or it's a replay renamed before that index existed (only
+/// renamed replays are in the games map), or it still has a replay's name.
+fn is_clippys_clip(
+    name: &str,
+    key: &str,
+    saved: &HashSet<String>,
+    renamed: &HashMap<String, String>,
+) -> bool {
+    saved.contains(key) || renamed.contains_key(key) || is_replay_name(name)
 }
 
 /// How a clip is keyed in the indexes: canonical path where it resolves
@@ -325,22 +378,23 @@ struct PruneCandidate {
 }
 
 /// Which candidates (by index) the cleanup policy removes:
-///   1. unkept cleanup — never-opened files older than `unkept_cutoff`;
-///   2. cap — then oldest-first until what's left fits under `cap`.
+///   1. unkept cleanup — unkept files older than `unkept_cutoff`;
+///   2. cap — then unkept files oldest-first until what's left fits under
+///      `cap`.
 ///
-/// Starred files are never removed but still count toward the cap, so it
-/// stays a real budget for the folder.
+/// A clip the user starred or opened in the editor is kept: neither pass
+/// removes it. Kept clips still count toward the cap, so when they alone
+/// exceed it the folder stays over — the cap never takes a clip the user
+/// has shown they care about.
 fn plan_prune(
     files: &[PruneCandidate],
     cap: Option<u64>,
     unkept_cutoff: Option<SystemTime>,
 ) -> Vec<usize> {
+    let kept = |i: usize| files[i].starred || files[i].opened;
     let mut victims: Vec<usize> = Vec::new();
     if let Some(cutoff) = unkept_cutoff {
-        victims.extend(
-            (0..files.len())
-                .filter(|&i| !files[i].starred && !files[i].opened && files[i].mtime < cutoff),
-        );
+        victims.extend((0..files.len()).filter(|&i| !kept(i) && files[i].mtime < cutoff));
     }
     if let Some(cap) = cap {
         let mut total: u64 = (0..files.len())
@@ -348,7 +402,7 @@ fn plan_prune(
             .map(|i| files[i].size)
             .sum();
         let mut oldest_first: Vec<usize> = (0..files.len())
-            .filter(|&i| !victims.contains(&i) && !files[i].starred)
+            .filter(|&i| !victims.contains(&i) && !kept(i))
             .collect();
         oldest_first.sort_by_key(|&i| files[i].mtime);
         for i in oldest_first {
@@ -370,22 +424,28 @@ pub struct StoragePruneResult {
     pub freed_bytes: u64,
     pub removed_count: u64,
     pub removed_paths: Vec<String>,
+    /// Clips the policy picked that couldn't be moved to the Recycle Bin
+    /// (open in another program, or the bin can't take them). They're left
+    /// where they are.
+    pub failed_count: u64,
     pub dry_run: bool,
 }
 
-/// Apply the user's cap + unkept-cleanup policy to the save directory.
-///   - `cap_bytes`: if Some(n), saved-replays bytes will be brought ≤ n by
-///     deleting oldest-first. None = no cap.
-///   - `unkept_max_days`: if Some(d), files not in the opened-index whose
-///     mtime is older than d days are deleted regardless of cap. None = skip
-///     unkept cleanup.
+/// Apply the user's cap + unkept-cleanup policy to the save directory. Off
+/// unless the user turned it on: with both arguments None nothing is removed.
+///   - `cap_bytes`: if Some(n), the bytes of Clippy's clips are brought ≤ n
+///     by removing unkept ones oldest-first. None = no cap.
+///   - `unkept_max_days`: if Some(d), unkept clips whose mtime is older than
+///     d days are removed regardless of cap. None = skip unkept cleanup.
 ///   - `dry_run`: when true, returns what would be removed without touching
 ///     disk. Frontend uses this for the "this will delete N files" prompt.
 ///
+/// Only clips Clippy saved are considered at all (`is_clippys_clip`); a
+/// starred or opened one is never removed (`plan_prune`). Removal means the
+/// Recycle Bin, so a clip the policy took can still be restored.
+///
 /// Safety: skips video files mtime'd within the last 30 seconds — those may
-/// still be in flight from `replay_save`'s mux. (`replay_save` writes through
-/// a temp dir, so files in the save dir are normally complete, but the
-/// guard rail costs nothing and catches edge cases.)
+/// still be in flight from a replay save, which writes into this folder.
 #[tauri::command]
 pub fn storage_prune(
     app: AppHandle,
@@ -394,13 +454,17 @@ pub fn storage_prune(
     dry_run: bool,
 ) -> Result<StoragePruneResult, String> {
     let save_dir = crate::replay::load_save_dir(&app);
+    let saved_path = saved_index_path(&app)?;
+    let games_path = clip_games_path(&app)?;
     let opened = read_index(&opened_index_path(&app)?);
     let starred = read_index(&starred_index_path(&app)?);
+    let saved = read_index(&saved_path);
+    let renamed = read_clip_games(&games_path);
     let now = SystemTime::now();
 
     // Snapshot candidates. Anything that fails to stat is silently skipped —
     // the user can re-run after fixing perms.
-    let mut files: Vec<(PathBuf, PruneCandidate)> = Vec::new();
+    let mut files: Vec<(PathBuf, String, PruneCandidate)> = Vec::new();
     let Ok(entries) = std::fs::read_dir(&save_dir) else {
         return Ok(StoragePruneResult {
             dry_run,
@@ -414,8 +478,8 @@ pub fn storage_prune(
         if !meta.is_file() {
             continue;
         }
-        let name = entry.file_name();
-        if !is_video_file(&name.to_string_lossy()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_video_file(&name) {
             continue;
         }
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -428,9 +492,15 @@ pub fn storage_prune(
         }
         let path = entry.path();
         let key = index_key(&path);
+        // Not Clippy's: never a candidate, and not counted toward the cap —
+        // the cap budgets what Clippy saved, not what else is in the folder.
+        if !is_clippys_clip(&name, &key, &saved, &renamed) {
+            continue;
+        }
         let raw = path.to_string_lossy().into_owned();
         files.push((
             path,
+            key.clone(),
             PruneCandidate {
                 size: meta.len(),
                 mtime,
@@ -440,30 +510,59 @@ pub fn storage_prune(
         ));
     }
 
-    let candidates: Vec<PruneCandidate> = files.iter().map(|(_, c)| *c).collect();
+    let candidates: Vec<PruneCandidate> = files.iter().map(|(_, _, c)| *c).collect();
     let unkept_cutoff = unkept_max_days
         .and_then(|days| now.checked_sub(Duration::from_secs(days.saturating_mul(86_400))));
-    let victims: Vec<(PathBuf, u64)> = plan_prune(&candidates, cap_bytes, unkept_cutoff)
-        .into_iter()
-        .map(|i| (files[i].0.clone(), files[i].1.size))
-        .collect();
+    let victims = plan_prune(&candidates, cap_bytes, unkept_cutoff);
 
     let mut freed: u64 = 0;
     let mut paths: Vec<String> = Vec::with_capacity(victims.len());
-    for (p, sz) in &victims {
-        if dry_run {
-            freed = freed.saturating_add(*sz);
-            paths.push(p.to_string_lossy().into_owned());
-            continue;
+    let mut gone_keys: Vec<&String> = Vec::new();
+    let mut failed: u64 = 0;
+    for i in victims {
+        let (p, key, c) = &files[i];
+        if !dry_run {
+            if let Err(e) = crate::library::recycle(p) {
+                failed += 1;
+                crate::diag(&app, format!("[storage] cleanup skipped a clip: {e}"));
+                continue;
+            }
+            gone_keys.push(key);
         }
-        if std::fs::remove_file(p).is_ok() {
-            freed = freed.saturating_add(*sz);
-            paths.push(p.to_string_lossy().into_owned());
-            // Best-effort cleanup: drop the entry from the opened index too,
-            // so a future file at the same path doesn't inherit "kept" state.
-            // We don't fail the whole prune on index-write errors — the file
-            // is already gone from disk.
+        freed = freed.saturating_add(c.size);
+        paths.push(p.to_string_lossy().into_owned());
+    }
+
+    if !gone_keys.is_empty() {
+        // Forget the removed clips, so a later file at the same path doesn't
+        // inherit their state. Best-effort — the files are already gone, so
+        // an index that can't be written doesn't fail the cleanup.
+        let mut saved = saved;
+        let before = saved.len();
+        for k in &gone_keys {
+            saved.remove(*k);
         }
+        if saved.len() != before {
+            let _ = write_index(&saved_path, &saved);
+        }
+        let mut renamed = renamed;
+        let before = renamed.len();
+        for k in &gone_keys {
+            renamed.remove(*k);
+        }
+        if renamed.len() != before {
+            let _ = write_clip_games(&games_path, &renamed);
+        }
+    }
+    if !dry_run && (!paths.is_empty() || failed > 0) {
+        crate::diag(
+            &app,
+            format!(
+                "[storage] cleanup moved {} clip(s) ({:.1} MB) to the Recycle Bin · {failed} skipped",
+                paths.len(),
+                freed as f64 / (1024.0 * 1024.0),
+            ),
+        );
     }
 
     let removed_count = paths.len() as u64;
@@ -471,6 +570,7 @@ pub fn storage_prune(
         freed_bytes: freed,
         removed_count,
         removed_paths: paths,
+        failed_count: failed,
         dry_run,
     })
 }
@@ -591,20 +691,78 @@ mod tests {
     }
 
     #[test]
-    fn cap_removes_oldest_unstarred_and_counts_starred_toward_it() {
+    fn cap_removes_oldest_unkept_and_counts_kept_toward_it() {
         let files = [
-            file(40, 10, true, true), // oldest, starred: kept, still counts
-            file(30, 9, true, false), // removed first
-            file(30, 8, true, false), // removed second
-            file(30, 1, true, false),
+            file(40, 10, false, true), // oldest, starred: kept, still counts
+            file(30, 9, false, false), // removed first
+            file(30, 8, false, false), // removed second
+            file(30, 1, false, false),
         ];
         // 130 total; cap 70 → drop 30 (→100), drop 30 (→70).
         assert_eq!(plan_prune(&files, Some(70), None), vec![1, 2]);
     }
 
     #[test]
-    fn a_cap_below_the_starred_total_removes_everything_else() {
-        let files = [file(50, 5, true, true), file(10, 4, true, false)];
-        assert_eq!(plan_prune(&files, Some(20), None), vec![1]);
+    fn cap_spares_opened_clips_like_starred_ones() {
+        let files = [
+            file(40, 10, true, false), // oldest, opened: kept
+            file(30, 9, false, false), // removed
+            file(30, 1, false, false),
+        ];
+        assert_eq!(plan_prune(&files, Some(70), None), vec![1]);
+    }
+
+    #[test]
+    fn a_cap_below_the_kept_total_removes_everything_else_and_no_more() {
+        let files = [
+            file(50, 5, false, true),
+            file(50, 4, true, false),
+            file(10, 3, false, false),
+        ];
+        // Kept clips alone are over the cap: the folder stays over it.
+        assert_eq!(plan_prune(&files, Some(20), None), vec![2]);
+    }
+
+    #[test]
+    fn with_no_policy_nothing_is_removed() {
+        let files = [file(10, 400, false, false), file(10, 1, false, false)];
+        assert_eq!(plan_prune(&files, None, None), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn only_clippys_own_clips_are_cleanup_candidates() {
+        let none = HashSet::new();
+        let no_games = HashMap::new();
+        let mine = |name: &str, key: &str, saved: &HashSet<String>, games: &HashMap<_, _>| {
+            is_clippys_clip(name, key, saved, games)
+        };
+        // Still under the name Clippy gave it.
+        assert!(mine(
+            "Clippy_Replay_Deadlock_2026-12-04_19-44-51.mp4",
+            "k",
+            &none,
+            &no_games
+        ));
+        assert!(mine(
+            "Clippy_Replay_2026-12-04_19-44-51.mp4",
+            "k",
+            &none,
+            &no_games
+        ));
+        // Another recorder's file, or an export named after its source.
+        assert!(!mine("2026-12-04 19-44-51.mkv", "k", &none, &no_games));
+        assert!(!mine("Raid kill.mp4", "k", &none, &no_games));
+        assert!(!mine(
+            "Clippy_Replay_Deadlock_2026-12-04_19-44-51 (2).mp4",
+            "k",
+            &none,
+            &no_games
+        ));
+        // Renamed, but Clippy recorded saving it (or, before that index
+        // existed, which game the rename hid).
+        let saved: HashSet<String> = ["k".to_string()].into();
+        assert!(mine("Raid kill.mp4", "k", &saved, &no_games));
+        let games: HashMap<String, String> = [("k".to_string(), "Deadlock".to_string())].into();
+        assert!(mine("Raid kill.mp4", "k", &none, &games));
     }
 }
