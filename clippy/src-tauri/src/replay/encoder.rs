@@ -53,10 +53,17 @@ pub mod windows_impl {
     // as success and switched off the ICodecAPI attempt — and when ICodecAPI
     // had been tried with them earlier it answered E_NOTIMPL, which read as
     // "AMD rejects bitrate/GOP over ICodecAPI". So neither property ever
-    // reached any encoder. The GUIDs now come from the `windows` crate. What
-    // the encoders do with the real ones is for the diag line to say;
-    // `KeyframeEnforcer` and the probe's bitrate calibration stay in place
-    // either way, since both measure rather than assume.
+    // reached any encoder. The GUIDs now come from the `windows` crate.
+    //
+    // Measured with the real ones on an RX 7900 XTX (2026-12-08, 1440p60):
+    // the AMD MFT accepts all three over ICodecAPI. It honors the GOP size
+    // (60 keyframes in a 59.4 s clip at a 1 s interval, none forced). It
+    // still overshoots the bitrate about twofold: the probe measured ×2.29,
+    // and a 21.8 Mbps request produced ~42.7 Mbps of gameplay. So the
+    // overshoot was never the missing property, and the probe's calibration
+    // is what lands the configured rate. `KeyframeEnforcer` stays as well:
+    // it does nothing for an encoder that keeps its GOP, and other vendors'
+    // MFTs are unmeasured.
     //
     // `MF_LOW_LATENCY = 1` on the attribute store tells the MFT we're a live
     // workload; without it AMD's MFT picks a transcode-quality preset that
@@ -581,6 +588,7 @@ pub mod windows_impl {
         });
 
         let mut report = EncoderRateControlReport {
+            requested_kbps: bitrate_kbps,
             cbr_set: false,
             bitrate_set: false,
             gop_set: false,
@@ -739,6 +747,9 @@ pub mod windows_impl {
     ///   that didn't succeed. Empty when everything worked.
     #[derive(Debug, Clone)]
     pub struct EncoderRateControlReport {
+        /// The bitrate asked of the encoder. Not always the user's setting:
+        /// the worker lowers it for an encoder measured to overshoot.
+        pub requested_kbps: u32,
         pub cbr_set: bool,
         pub bitrate_set: bool,
         pub gop_set: bool,

@@ -546,8 +546,16 @@ fn run_worker(
         Some(src) => format!("CBR({src})"),
         None => "DEFAULT".to_string(),
     };
+    // What was sent, which calibration may have lowered from the setting:
+    // printing the setting here made a 21.8 Mbps request read as 50.
     let bitrate_label = match rate_report.bitrate_source {
-        Some(src) => format!("{}kbps({src})", settings.video_bitrate_kbps),
+        Some(src) if rate_report.requested_kbps == settings.video_bitrate_kbps => {
+            format!("{}kbps({src})", rate_report.requested_kbps)
+        }
+        Some(src) => format!(
+            "{}kbps({src}, for {}kbps)",
+            rate_report.requested_kbps, settings.video_bitrate_kbps
+        ),
         None => "DEFAULT".to_string(),
     };
     let gop_label = match (rate_report.applied_gop_frames, rate_report.gop_source) {
