@@ -577,13 +577,17 @@ pub fn storage_prune(
 
 /// Auto-prune cache files that haven't been touched in `days` days. Runs on
 /// app start in a background thread so a slow disk doesn't block startup.
-pub(crate) fn prune_old_cache(dir: PathBuf, days: u64) {
+///
+/// Only cache: everything in this folder can be made again from its source.
+/// A saved project that's still here (see project::migrate_legacy_projects)
+/// can't, so it's never swept.
+pub(crate) fn prune_old_cache(dir: &Path, days: u64) {
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(days * 24 * 60 * 60));
     let Some(cutoff) = cutoff else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -591,6 +595,9 @@ pub(crate) fn prune_old_cache(dir: PathBuf, days: u64) {
             continue;
         };
         if !meta.is_file() {
+            continue;
+        }
+        if crate::project::is_project_file(&entry.file_name().to_string_lossy()) {
             continue;
         }
         // Use mtime; access-time tracking is often disabled on Windows.
@@ -721,6 +728,30 @@ mod tests {
         ];
         // Kept clips alone are over the cap: the folder stays over it.
         assert_eq!(plan_prune(&files, Some(20), None), vec![2]);
+    }
+
+    #[test]
+    fn the_cache_sweep_removes_stale_cache_but_never_a_saved_project() {
+        let dir = std::env::temp_dir().join(format!("clippy-test-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = |name: &str| {
+            let p = dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400))
+                .unwrap();
+            p
+        };
+        let old_cache = stale("aaaa.remux.mp4");
+        let old_project = stale("aaaa.project.json");
+        let fresh_cache = dir.join("bbbb.remux.mp4");
+        std::fs::write(&fresh_cache, b"x").unwrap();
+
+        prune_old_cache(&dir, 30);
+        assert!(!old_cache.exists());
+        assert!(old_project.exists());
+        assert!(fresh_cache.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

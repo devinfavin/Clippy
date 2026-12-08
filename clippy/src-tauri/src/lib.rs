@@ -320,11 +320,16 @@ pub fn run() {
             }
 
             // Auto-prune cache files >30 days untouched. Background thread so a
-            // slow disk doesn't block startup. Manual "Clear cache" is exposed
-            // via the clear_cache command for users who want it now.
+            // slow disk doesn't block startup. Saved projects used to live in
+            // the cache folder; they're moved out first so the sweep only ever
+            // sees cache.
             if let Ok(data_dir) = app.path().app_data_dir() {
                 let proxies = data_dir.join("proxies");
-                std::thread::spawn(move || storage::prune_old_cache(proxies, 30));
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    project::migrate_legacy_projects_for(&handle);
+                    storage::prune_old_cache(&proxies, 30);
+                });
             }
 
             // Bind the listener synchronously so the port is known before any
