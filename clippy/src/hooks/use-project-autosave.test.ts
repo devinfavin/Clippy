@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
-import { useProjectAutosave } from "./use-project-autosave";
+import { flushPendingEdits, useProjectAutosave } from "./use-project-autosave";
 import { setTauriInvokeHandler } from "../test/setup";
 import type { Region } from "../types";
 
@@ -97,5 +97,35 @@ describe("useProjectAutosave", () => {
     rerender(base({ regions: [] }));
     vi.advanceTimersByTime(5000);
     expect(saves).toEqual([]);
+  });
+  it("writes an edit still inside the debounce when the window is about to close", () => {
+    const { rerender } = renderHook((p: Props) => useProjectAutosave(p), {
+      initialProps: base({}),
+    });
+    rerender(base({ regions: [region("r1", 1, 2)] }));
+    vi.advanceTimersByTime(100);
+    expect(saves).toEqual([]);
+
+    // The close button, just before it asks the window to close.
+    flushPendingEdits();
+    expect(saves).toEqual([{ srcPath: "a.mp4", regions: [region("r1", 1, 2)] }]);
+
+    // Written once: the debounce timer doesn't fire a second save.
+    vi.advanceTimersByTime(5000);
+    expect(saves).toHaveLength(1);
+  });
+
+  it("also flushes when the page is torn down or the window loses focus", () => {
+    for (const ev of ["beforeunload", "pagehide", "blur"]) {
+      saves = [];
+      const { rerender, unmount } = renderHook((p: Props) => useProjectAutosave(p), {
+        initialProps: base({}),
+      });
+      rerender(base({ regions: [region(ev, 1, 2)] }));
+      window.dispatchEvent(new Event(ev));
+      expect(saves, ev).toHaveLength(1);
+      unmount();
+      expect(saves, `${ev}: unmount has nothing left to write`).toHaveLength(1);
+    }
   });
 });

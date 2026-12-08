@@ -11,6 +11,19 @@ import type {
 
 const DEBOUNCE_MS = 600;
 
+/** Window event that writes the pending edit out now. */
+const FLUSH_EVENT = "clippy:flush-edits";
+
+/**
+ * Write any edit still waiting out its debounce. For code about to close
+ * the window: `save_project` is a synchronous command, handled in order on
+ * the backend's main thread, so a flush sent before the close request is
+ * on disk before the window goes.
+ */
+export function flushPendingEdits(): void {
+  window.dispatchEvent(new Event(FLUSH_EVENT));
+}
+
 type Pending = { path: string; state: ProjectState; json: string; timer: number };
 
 function write(path: string, state: ProjectState) {
@@ -69,7 +82,20 @@ export function useProjectAutosave(args: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [srcPath, loadedFor, regions, trackMix, trackColors, trackNames]);
 
-  // Closing the window or unmounting the editor keeps the last edit.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => () => flush(), []);
+  // Unmounting the editor keeps the last edit — and so does closing the
+  // window, which unmounts nothing: the page is simply torn down, and an
+  // edit made in the last 600 ms went with it. The title bar's close button
+  // asks for a flush first (FLUSH_EVENT). Alt+F4, the taskbar and the tray
+  // don't pass through our code, so the page-teardown events and losing
+  // focus flush too; those are best effort, the first is the guarantee.
+  useEffect(() => {
+    const events = [FLUSH_EVENT, "beforeunload", "pagehide", "blur"];
+    events.forEach((ev) => window.addEventListener(ev, flush));
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, flush));
+      flush();
+    };
+    // flush only reads refs, so a stale closure is fine.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 }

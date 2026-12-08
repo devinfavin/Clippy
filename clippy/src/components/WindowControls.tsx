@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { flushPendingEdits } from "../hooks/use-project-autosave";
 
 /**
  * Min / Max-Restore / Close controls for the custom title bar.
@@ -64,7 +65,11 @@ export function WindowControls() {
         className="window-control window-control-close"
         title="Close"
         aria-label="Close"
-        onClick={() => { void win.close(); }}
+        onClick={() => {
+          // An edit still inside its autosave debounce is written first.
+          flushPendingEdits();
+          void win.close();
+        }}
       >
         <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden>
           <line x1="3" y1="3" x2="9" y2="9" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
