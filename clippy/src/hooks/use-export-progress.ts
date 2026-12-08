@@ -1,21 +1,19 @@
 import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ExportProgress, Phase } from "../types";
+import type { ExportProgress, ExportRun } from "../types";
 
-export function useExportProgress(setPhase: React.Dispatch<React.SetStateAction<Phase>>): void {
+export function useExportProgress(
+  setExportRun: React.Dispatch<React.SetStateAction<ExportRun | null>>,
+): void {
   useEffect(() => {
     let unlisten: UnlistenFn | null = null;
     listen<ExportProgress>("export:progress", (event) => {
-      setPhase((p) =>
-        p.kind === "exporting"
-          ? { ...p, progress: event.payload.progress }
-          : p
-      );
+      setExportRun((run) => (run ? { ...run, progress: event.payload.progress } : run));
     }).then((u) => (unlisten = u));
     return () => {
       unlisten?.();
     };
-    // setPhase is a setState dispatcher, stable across renders
+    // setExportRun is a setState dispatcher, stable across renders
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 }

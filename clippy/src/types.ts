@@ -155,13 +155,18 @@ export type ProxyResult = { play_path: string; cached: boolean; strategy: string
 export type ProxyProgress = { progress: number; elapsed_secs: number; eta_secs: number | null };
 export type ExportProgress = { progress: number; elapsed_secs: number };
 
+/// Where the open file is on its way to being editable. An export is not a
+/// phase: it runs alongside, and opening another file while one is being
+/// written must not hide it (nor its end unlock a file still loading).
 export type Phase =
   | { kind: "idle" }
   | { kind: "probing" }
   | { kind: "proxying"; progress: number; eta: number | null }
   | { kind: "ready" }
-  | { kind: "exporting"; progress: number; current: number; total: number }
   | { kind: "error"; message: string };
+
+/// The export in flight: clip `current` of `total`, `progress` 0..1 within it.
+export type ExportRun = { progress: number; current: number; total: number };
 
 // Spatial crop in source-pixel coordinates. x/y is the top-left origin.
 // Persisted per region; `undefined` means no crop (stream-copy stays valid).

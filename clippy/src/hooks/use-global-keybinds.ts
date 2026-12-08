@@ -11,7 +11,7 @@ import type { Phase } from "../types";
 /// Window-level keydown handler that dispatches in-app actions when the
 /// user presses a bound shortcut. Suppressed while a modal is open (`blocked`),
 /// while the keybind editor is capturing, while typing into INPUT/TEXTAREA,
-/// and (for non-openFile actions) when the editor isn't in a ready/exporting
+/// and (for non-openFile actions) when the editor isn't in a ready
 /// phase.
 export function useGlobalKeybinds(args: {
   keybinds: Keybinds;
@@ -29,7 +29,7 @@ export function useGlobalKeybinds(args: {
     const onKey = (e: KeyboardEvent) => {
       // Don't fire app shortcuts while the keybind editor is capturing.
       if (listeningAction != null) return;
-      // openFile is allowed even before a video is loaded; everything else needs a ready/exporting phase.
+      // openFile is allowed even before a video is loaded; everything else needs a loaded file.
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
 
@@ -37,14 +37,14 @@ export function useGlobalKeybinds(args: {
         // Global actions are routed by the OS hotkey, not the in-app dispatch.
         if (GLOBAL_ACTIONS.has(action)) continue;
         if (matchesBinding(e, keybinds[action])) {
-          if (action !== "openFile" && phase.kind !== "ready" && phase.kind !== "exporting") return;
+          if (action !== "openFile" && phase.kind !== "ready") return;
           e.preventDefault();
           dispatch(action);
           return;
         }
       }
       // Nothing claimed the key: Ctrl+Y redoes, as elsewhere on Windows.
-      if (matchesBinding(e, REDO_ALIAS) && (phase.kind === "ready" || phase.kind === "exporting")) {
+      if (matchesBinding(e, REDO_ALIAS) && phase.kind === "ready") {
         e.preventDefault();
         dispatch("redo");
       }

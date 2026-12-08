@@ -11,6 +11,7 @@ import {
   type ExportFormat,
   type ExportMode,
   type GifResolution,
+  type ExportRun,
   type Phase,
   type ProjectState,
   type ProxyResult,
@@ -135,6 +136,14 @@ function Editor() {
   const [proxyPath, setProxyPath] = useState<string | null>(null);
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  // The export being written, if any. Kept apart from `phase`: a file can be
+  // opened while an export runs, and each used to overwrite the other — the
+  // load hid the export's progress and Cancel, and the export finishing
+  // unlocked an editor whose file was still loading.
+  const [exportRun, setExportRun] = useState<ExportRun | null>(null);
+  const exporting = exportRun != null;
+  // Ready, and not writing an export: the state export / frame actions need.
+  const idleReady = phase.kind === "ready" && !exporting;
 
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -517,7 +526,7 @@ function Editor() {
   );
   useReplaySavedToast(openSavedReplay, setReplaySavedToast, setReplayError);
   useProxyProgress(setPhase);
-  useExportProgress(setPhase);
+  useExportProgress(setExportRun);
 
   // Forward-declared above the Esc gate so the effect's deps stay honest;
   // the actual cropEditingRegionId state hook lives further down. Kept here
@@ -1049,7 +1058,7 @@ function Editor() {
   const movePendingTimeRef = useRef<number | null>(null);
 
   const startRegionMove = (e: React.PointerEvent<HTMLElement>, r: Region) => {
-    if (phase.kind !== "ready" && phase.kind !== "exporting") return;
+    if (phase.kind !== "ready") return;
     e.stopPropagation();
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -1146,7 +1155,7 @@ function Editor() {
       copied = false;
       logErr("copy_files_to_clipboard", e);
     }
-    setPhase({ kind: "ready" });
+    setExportRun(null);
     setLastExport({ paths, copied });
   }, []);
 
@@ -1161,9 +1170,8 @@ function Editor() {
 
   // Quick export (`quick`) skips both dialogs: the modal's remembered
   // settings, and numbered names in the Exports folder for a save dialog.
-  const runExport = useCallback(async (quick: boolean) => {
+  const runExportOnce = useCallback(async (quick: boolean) => {
     if (!srcPath) return;
-    if (phase.kind === "exporting") return;
     const clips = collectClips();
     if (clips.length === 0) {
       setNotice(quick ? "No regions to export. Set in/out points first." : "No regions to export.");
@@ -1251,7 +1259,7 @@ function Editor() {
       if (!dest) return;
 
       exportCancelRef.current = false;
-      setPhase({ kind: "exporting", progress: 0, current: 1, total: 1 });
+      setExportRun({ progress: 0, current: 1, total: 1 });
       try {
         const regionPayload = clips.map(toRegionExport);
         if (isGif) {
@@ -1292,7 +1300,7 @@ function Editor() {
         }
         await finishExport([dest]);
       } catch (e) {
-        setPhase({ kind: "ready" });
+        setExportRun(null);
         // Cancelled: nothing was written, and that's not a failure.
         if (!exportCancelRef.current) setNotice(`Export failed: ${e}`);
       }
@@ -1341,7 +1349,7 @@ function Editor() {
     try {
       for (let i = 0; i < clips.length; i++) {
         if (exportCancelRef.current) break;
-        setPhase({ kind: "exporting", progress: 0, current: i + 1, total: clips.length });
+        setExportRun({ progress: 0, current: i + 1, total: clips.length });
         const c = clips[i];
         if (isGif) {
           await invoke("export_clip_gif", {
@@ -1398,16 +1406,30 @@ function Editor() {
       }
     } catch (e) {
       if (!exportCancelRef.current) {
-        setPhase({ kind: "ready" });
+        setExportRun(null);
         setNotice(`Export failed: ${e}`);
         return;
       }
     }
     // Cancelled. The clips already written stay, and are shown — but not
     // put on the clipboard: the user stopped this export.
-    setPhase({ kind: "ready" });
+    setExportRun(null);
     if (done.length > 0) setLastExport({ paths: done, copied: false });
-  }, [srcPath, phase.kind, collectClips, exportMode, exportSize, exportFormat, exportPreserveTracks, exportGifResolution, info, trackMix, finishExport]);
+  }, [srcPath, collectClips, exportMode, exportSize, exportFormat, exportPreserveTracks, exportGifResolution, info, trackMix, finishExport]);
+
+  // One export at a time. The ref covers the whole run, save dialog
+  // included: checking state alone let a second run start while the first
+  // one's dialog was still open.
+  const exportBusyRef = useRef(false);
+  const runExport = useCallback(async (quick: boolean) => {
+    if (exportBusyRef.current) return;
+    exportBusyRef.current = true;
+    try {
+      await runExportOnce(quick);
+    } finally {
+      exportBusyRef.current = false;
+    }
+  }, [runExportOnce]);
 
   // Alias for the keybind dispatcher.
   const handleExport = openExport;
@@ -1561,7 +1583,7 @@ function Editor() {
   }, [scrubTo, timeFromPointer]);
 
   const onTimelinePointerDown = (e: React.PointerEvent) => {
-    if (phase.kind !== "ready" && phase.kind !== "exporting") return;
+    if (phase.kind !== "ready") return;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setIsScrubbing(true);
     // Click landing outside any region band clears the active selection so
@@ -1780,12 +1802,12 @@ function Editor() {
         etaSecs: phase.eta,
       };
     }
-    if (phase.kind === "exporting") {
+    if (exportRun) {
       const label =
-        phase.total > 1
-          ? `Exporting clip ${phase.current}/${phase.total}`
+        exportRun.total > 1
+          ? `Exporting clip ${exportRun.current}/${exportRun.total}`
           : `Exporting`;
-      return { kind: "phase", label, progress: phase.progress, onCancel: cancelExport };
+      return { kind: "phase", label, progress: exportRun.progress, onCancel: cancelExport };
     }
     if (draftIn != null || draftOut != null) {
       return { kind: "draft", inSecs: draftIn, outSecs: draftOut };
@@ -1838,6 +1860,7 @@ function Editor() {
     return null;
   }, [
     phase,
+    exportRun,
     srcPath,
     lastExport,
     replaySavedToast,
@@ -1959,7 +1982,7 @@ function Editor() {
         <button
           className="btn primary"
           onClick={openExport}
-          disabled={phase.kind !== "ready" || !srcPath || exportableCount === 0}
+          disabled={!idleReady || !srcPath || exportableCount === 0}
           title={`${formatKeybind(keybinds.export)} · Quick export, no dialogs: ${formatKeybind(keybinds.quickExport)}`}
         >
           {exportableCount > 1 ? `Export ${exportableCount} regions…` : "Export…"}
@@ -2117,7 +2140,7 @@ function Editor() {
             regions={regions}
             activeId={activeRegionId}
             playheadSecs={currentTime}
-            hasSource={!!srcPath && phase.kind === "ready"}
+            hasSource={!!srcPath && idleReady}
             loopingRegionId={loopingRegionId}
             onFocus={(id) => {
               // null = explicit deselect (re-click on the active row). Don't
@@ -2149,7 +2172,7 @@ function Editor() {
             })()}
             sourceWidth={info?.width ?? 0}
             sourceHeight={info?.height ?? 0}
-            hasSource={!!srcPath && phase.kind === "ready"}
+            hasSource={!!srcPath && idleReady}
             regionCount={regions.length}
             onLaunchEditor={(id) => startCropEdit(id)}
             onSetPresetForActive={(crop) => {
@@ -2389,7 +2412,7 @@ function Editor() {
           </button>
           <button
             onClick={saveCurrentFrame}
-            disabled={!srcPath || phase.kind !== "ready"}
+            disabled={!srcPath || !idleReady}
             className={`mark-secondary${frameAction === "save" ? " btn-armed" : ""}`}
             title={
               frameAction === "save"
