@@ -76,16 +76,40 @@ pub enum FeedPlan {
     Continuous,
     /// A gap: feed this many frames of silence first.
     Pad(u64),
+    /// An overlap: the packet starts this many frames before the timeline
+    /// says the last one ended. Leave them out, once `Overlap` agrees the
+    /// overlap is there to stay.
+    Drop(u64),
     /// Too far out (a gap longer than the whole buffer, or time ran
     /// backwards): restart the timeline at this packet.
     Restart,
+}
+
+/// Where a packet's timestamp came from.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Stamp {
+    /// The device's own capture time for the packet's first sample.
+    Device,
+    /// When the capture thread read the packet: the fallback while WASAPI
+    /// flags its timestamps as unreliable. Packets read in a burst all carry
+    /// about the same time, so these overlap without any audio being surplus.
+    ReadTime,
 }
 
 /// Jitter tolerated before a gap counts (read-time PTS fallback can wobble
 /// by a poll interval or two).
 const FEED_TOLERANCE: i64 = 200_000; // 20 ms
 
-pub fn plan_feed(expected: Option<i64>, pts: i64, sample_rate: u32, max_pad_secs: u32) -> FeedPlan {
+/// A jump back further than this is a clock reset, not an overlap.
+const RESET_BACK: i64 = 5_000_000; // 500 ms
+
+pub fn plan_feed(
+    expected: Option<i64>,
+    pts: i64,
+    sample_rate: u32,
+    max_pad_secs: u32,
+    stamp: Stamp,
+) -> FeedPlan {
     let Some(expected) = expected else {
         return FeedPlan::Start;
     };
@@ -94,17 +118,64 @@ pub fn plan_feed(expected: Option<i64>, pts: i64, sample_rate: u32, max_pad_secs
         return FeedPlan::Continuous;
     }
     if gap < 0 {
-        // Small overlaps are clock wobble; a big jump back is a reset.
-        return if gap < -5_000_000 {
-            FeedPlan::Restart
-        } else {
-            FeedPlan::Continuous
+        if gap < -RESET_BACK {
+            return FeedPlan::Restart;
+        }
+        // A device whose clock runs fast against the PC's hands over more
+        // samples than the time that passed. Fed as-is they pushed the
+        // timeline ahead of the capture clock, and so the track later against
+        // the video, until the 500 ms reset: the mirror of the slow clock
+        // that `Pad` tops up. Read-time stamps overlap for no such reason.
+        // One overlapping packet proves nothing either way: see `Overlap`.
+        return match stamp {
+            Stamp::Device => {
+                FeedPlan::Drop((-gap as i128 * sample_rate as i128 / 10_000_000) as u64)
+            }
+            Stamp::ReadTime => FeedPlan::Continuous,
         };
     }
     if gap > max_pad_secs as i64 * 10_000_000 {
         return FeedPlan::Restart;
     }
     FeedPlan::Pad((gap as i128 * sample_rate as i128 / 10_000_000) as u64)
+}
+
+/// How long packets must keep overlapping before any audio is left out.
+const OVERLAP_HOLD: i64 = 10_000_000; // 1 s
+
+/// Holds `FeedPlan::Drop` back until the overlap has lasted `OVERLAP_HOLD`.
+///
+/// A clock running fast overlaps on every packet from then on. Timestamp
+/// jitter overlaps on a few: a virtual microphone measured on the dev
+/// machine swung 20 ms on single packets with no drift at all, and acting on
+/// those would cut audio that belongs in the track. So the run has to be
+/// unbroken, and what is dropped is the smallest overlap seen during it.
+#[derive(Debug, Default)]
+pub struct Overlap {
+    /// PTS of the first packet of the current run, and the least overlap
+    /// (frames) seen in it.
+    run: Option<(i64, u64)>,
+}
+
+impl Overlap {
+    /// Pass every packet's plan through here, in order.
+    pub fn settle(&mut self, plan: FeedPlan, pts: i64) -> FeedPlan {
+        let FeedPlan::Drop(frames) = plan else {
+            self.run = None;
+            return plan;
+        };
+        let (since, least) = match self.run {
+            Some((since, least)) => (since, least.min(frames)),
+            None => (pts, frames),
+        };
+        if pts - since >= OVERLAP_HOLD {
+            self.run = None;
+            FeedPlan::Drop(least)
+        } else {
+            self.run = Some((since, least));
+            FeedPlan::Continuous
+        }
+    }
 }
 
 /// One output frame in a saved AAC track: a captured frame (index into the
@@ -395,27 +466,146 @@ mod tests {
 
     #[test]
     fn feed_plan_starts_continues_pads_and_restarts() {
-        assert_eq!(plan_feed(None, 123, SR, 60), FeedPlan::Start);
-        // Within 20 ms either way: continuous.
+        for stamp in [Stamp::Device, Stamp::ReadTime] {
+            assert_eq!(plan_feed(None, 123, SR, 60, stamp), FeedPlan::Start);
+            // Within 20 ms either way: continuous.
+            assert_eq!(
+                plan_feed(Some(1_000_000), 1_150_000, SR, 60, stamp),
+                FeedPlan::Continuous
+            );
+            assert_eq!(
+                plan_feed(Some(1_000_000), 850_000, SR, 60, stamp),
+                FeedPlan::Continuous
+            );
+            // 1 s gap → 48 000 frames of silence.
+            assert_eq!(
+                plan_feed(Some(0), 10_000_000, SR, 60, stamp),
+                FeedPlan::Pad(48_000)
+            );
+            // Gap longer than the buffer, or a big jump back: restart.
+            assert_eq!(
+                plan_feed(Some(0), 61 * 10_000_000, SR, 60, stamp),
+                FeedPlan::Restart
+            );
+            assert_eq!(
+                plan_feed(Some(10_000_000), 0, SR, 60, stamp),
+                FeedPlan::Restart
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlap_is_dropped_only_on_a_device_timestamp() {
+        // The packet starts 30 ms before the timeline says the last ended.
         assert_eq!(
-            plan_feed(Some(1_000_000), 1_150_000, SR, 60),
+            plan_feed(Some(1_000_000), 700_000, SR, 60, Stamp::Device),
+            FeedPlan::Drop(1_440)
+        );
+        // Read-time stamps bunch up when packets are read in a burst.
+        assert_eq!(
+            plan_feed(Some(1_000_000), 700_000, SR, 60, Stamp::ReadTime),
             FeedPlan::Continuous
         );
-        assert_eq!(
-            plan_feed(Some(1_000_000), 850_000, SR, 60),
-            FeedPlan::Continuous
-        );
-        // 1 s gap → 48 000 frames of silence.
-        assert_eq!(
-            plan_feed(Some(0), 10_000_000, SR, 60),
-            FeedPlan::Pad(48_000)
-        );
-        // Gap longer than the buffer, or a big jump back: restart.
-        assert_eq!(
-            plan_feed(Some(0), 61 * 10_000_000, SR, 60),
-            FeedPlan::Restart
-        );
-        assert_eq!(plan_feed(Some(10_000_000), 0, SR, 60), FeedPlan::Restart);
+    }
+
+    const PACKET: i64 = 480;
+
+    fn dur(frames: i64) -> i64 {
+        frames * 10_000_000 / SR as i64
+    }
+
+    /// The capture thread's bookkeeping around the plan, without an encoder.
+    #[derive(Default)]
+    struct Feeder {
+        expected: Option<i64>,
+        overlap: Overlap,
+        dropped: i64,
+        padded: i64,
+    }
+
+    impl Feeder {
+        fn feed(&mut self, pts: i64) {
+            let plan = plan_feed(self.expected, pts, SR, 60, Stamp::Device);
+            let mut frames = PACKET;
+            let at = match self.overlap.settle(plan, pts) {
+                FeedPlan::Start | FeedPlan::Restart => pts,
+                FeedPlan::Continuous => self.expected.unwrap(),
+                FeedPlan::Pad(n) => {
+                    self.padded += n as i64;
+                    self.expected.unwrap() + dur(n as i64)
+                }
+                FeedPlan::Drop(n) => {
+                    let n = (n as i64).min(PACKET);
+                    self.dropped += n;
+                    frames -= n;
+                    self.expected.unwrap()
+                }
+            };
+            if frames > 0 {
+                self.expected = Some(at + dur(frames));
+            }
+        }
+    }
+
+    /// Run 10 ms packets from a device whose clock is off by `ppm` for
+    /// `secs` of PC time. Returns the furthest the timeline got from the
+    /// capture clock (100 ns).
+    fn worst_offset(ppm: i64, secs: i64) -> i64 {
+        let mut f = Feeder::default();
+        let mut worst = 0i64;
+        // A fast clock fills a packet in less PC time than its 10 ms.
+        let step = dur(PACKET) * 1_000_000 / (1_000_000 + ppm);
+        let mut pts = 0i64;
+        while pts < secs * 10_000_000 {
+            f.feed(pts);
+            worst = worst.max((f.expected.unwrap() - (pts + step)).abs());
+            pts += step;
+        }
+        worst
+    }
+
+    #[test]
+    fn a_clock_off_in_either_direction_stays_within_tolerance() {
+        // 500 ppm for an hour is 1.8 s of drift. Uncorrected, a fast clock
+        // carried the track 500 ms late before the timeline reset.
+        // Tolerance, plus what drifts in during the hold, plus rounding.
+        let limit = FEED_TOLERANCE + 20_000;
+        assert!(worst_offset(500, 3_600) <= limit, "fast clock");
+        assert!(worst_offset(-500, 3_600) <= limit, "slow clock");
+        assert!(worst_offset(0, 600) <= 10_000, "true clock");
+    }
+
+    #[test]
+    fn jittery_timestamps_cost_no_audio() {
+        // No drift, but every fifth packet is stamped 25 ms early: an
+        // overlap past the tolerance that never lasts.
+        let mut f = Feeder::default();
+        for k in 0..60_000i64 {
+            let jitter = if k % 5 == 4 { -250_000 } else { 0 };
+            f.feed(k * dur(PACKET) + jitter);
+        }
+        assert_eq!((f.dropped, f.padded), (0, 0));
+    }
+
+    #[test]
+    fn a_lasting_overlap_is_worked_off_a_packet_at_a_time() {
+        // The timeline is 45 ms ahead of the device from here on (a late
+        // anchor, say). Nothing goes for the first second; then one packet a
+        // second until it is back inside the tolerance.
+        let mut f = Feeder::default();
+        f.feed(0);
+        let ahead = 450_000;
+        let mut dropped_at = Vec::new();
+        for k in 1..600i64 {
+            let before = f.dropped;
+            f.feed(k * dur(PACKET) - ahead);
+            if f.dropped > before {
+                dropped_at.push(k);
+            }
+        }
+        assert_eq!(f.dropped, 3 * PACKET, "45 ms → 15 ms, in whole packets");
+        assert_eq!(dropped_at.len(), 3);
+        assert!(dropped_at[0] >= 100, "held for a second first");
     }
 
     #[test]

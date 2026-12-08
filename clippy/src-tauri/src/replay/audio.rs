@@ -749,6 +749,7 @@ mod windows_impl {
             };
         }
         let mut aac_expected: Option<i64> = None;
+        let mut aac_overlap = crate::replay::aac::Overlap::default();
 
         // We own a started stream from here on; the worker commits to
         // expecting packets from us once it sees this Ok.
@@ -975,8 +976,14 @@ mod windows_impl {
                     match feed_aac(
                         enc,
                         &mut aac_expected,
+                        &mut aac_overlap,
                         &payload,
                         pts,
+                        if timestamp_unreliable {
+                            crate::replay::aac::Stamp::ReadTime
+                        } else {
+                            crate::replay::aac::Stamp::Device
+                        },
                         bytes_per_frame,
                         duration_secs,
                     ) {
@@ -1244,13 +1251,18 @@ mod windows_impl {
     }
 
     /// Feed one captured PCM packet into the live encoder on its gapless
-    /// timeline (see `aac::plan_feed`): pads gaps with silence, restarts the
-    /// encoder after a gap longer than the buffer. Returns encoded frames.
+    /// timeline (see `aac::plan_feed`): pads gaps with silence, leaves out
+    /// what a fast device clock delivered beyond the time that passed,
+    /// restarts the encoder after a gap longer than the buffer. Returns
+    /// encoded frames.
+    #[allow(clippy::too_many_arguments)]
     fn feed_aac(
         enc: &mut crate::replay::aac::AacEncoder,
         expected: &mut Option<i64>,
-        pcm: &[u8],
+        overlap: &mut crate::replay::aac::Overlap,
+        mut pcm: &[u8],
         pts: i64,
+        stamp: crate::replay::aac::Stamp,
         bytes_per_frame: u32,
         duration_secs: u32,
     ) -> Result<Vec<(Vec<u8>, i64)>, String> {
@@ -1258,9 +1270,20 @@ mod windows_impl {
         let rate = enc.sample_rate();
         let per_frame = bytes_per_frame.max(1) as usize;
         let mut out = Vec::new();
-        let mut at = match plan_feed(*expected, pts, rate, duration_secs) {
+        let plan = plan_feed(*expected, pts, rate, duration_secs, stamp);
+        let mut at = match overlap.settle(plan, pts) {
             FeedPlan::Start => pts,
             FeedPlan::Continuous => expected.unwrap_or(pts),
+            FeedPlan::Drop(frames) => {
+                let skip = (frames as usize).min(pcm.len() / per_frame);
+                pcm = &pcm[skip * per_frame..];
+                if pcm.is_empty() {
+                    // The whole packet is surplus. The timeline stays where
+                    // it is, so the next packet is that much closer to it.
+                    return Ok(out);
+                }
+                expected.unwrap_or(pts)
+            }
             FeedPlan::Pad(frames) => {
                 let mut at = expected.unwrap_or(pts);
                 let mut left = frames as usize;
