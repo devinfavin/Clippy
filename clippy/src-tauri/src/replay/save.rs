@@ -286,8 +286,41 @@ async fn probe_saved_clip(mp4: &Path) -> Option<(f64, f64)> {
 /// the in-game overlay can reflect "writing → bsf → muxing → finalizing".
 /// Pure-Rust call sites (`clippy-self-test`'s `save_path` step, test
 /// harnesses) pass `None` and skip the events.
+///
+/// The clip is written as `name.partial.mp4` beside `out_mp4` and renamed
+/// onto it only once it is whole. A save that fails part-way (a full disk,
+/// most likely) leaves nothing: it used to leave a truncated file under
+/// the clip's real name, which looked like any other clip.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_and_mux(
+    packets: &[VideoPacket],
+    audio_tracks: &[AudioTrackSnapshot],
+    fps: u32,
+    encoder_name: &str,
+    width: u32,
+    height: u32,
+    out_mp4: &Path,
+    progress: Option<(&tauri::AppHandle, u64)>,
+) -> Result<SaveTimings, String> {
+    // Dropped without `commit` on any error below, which removes the file.
+    let partial = crate::export::PartialOutput::new(&out_mp4.to_string_lossy());
+    let timings = write_and_mux_to(
+        packets,
+        audio_tracks,
+        fps,
+        encoder_name,
+        width,
+        height,
+        Path::new(&partial.path()),
+        progress,
+    )
+    .await?;
+    partial.commit()?;
+    Ok(timings)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_and_mux_to(
     packets: &[VideoPacket],
     audio_tracks: &[AudioTrackSnapshot],
     fps: u32,
@@ -418,6 +451,13 @@ pub async fn write_and_mux(
                     effective_fps: effective_fps(packets, fps),
                     video_secs: Some(m.video_secs),
                 });
+            }
+            // The disk or the folder refused the write. ffmpeg would be
+            // writing to the same place: say so now.
+            Err(e) if super::mp4::is_write_failure(&e) => {
+                return Err(format!(
+                    "couldn't write the clip — is the drive full or the folder read-only? ({e})"
+                ));
             }
             Err(e) => {
                 if let Some((app, _)) = progress {

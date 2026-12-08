@@ -32,6 +32,7 @@ const NAL_AUD: u8 = 9;
 /// Target chunk length when interleaving tracks.
 const CHUNK_SECS: f64 = 0.5;
 
+#[derive(Debug)]
 pub struct VideoMp4 {
     /// PTS (100 ns) of the first written sample — t = 0 in the file.
     pub first_pts: i64,
@@ -54,6 +55,17 @@ pub struct AudioTrackInput<'a> {
 }
 
 /// Write `packets` (Annex B access units, PTS in 100 ns) as a video-only MP4.
+/// How a failure to write the file starts, as opposed to a stream this
+/// writer can't take (B-frames, no keyframe). The second kind is worth
+/// handing to ffmpeg; the first would fail there too, on the same disk.
+const WRITE_FAILED: &str = "write ";
+
+/// Whether `err` (from [`write_mp4`] or [`write_video_mp4`]) is the disk or
+/// the folder refusing the write.
+pub fn is_write_failure(err: &str) -> bool {
+    err.starts_with(WRITE_FAILED)
+}
+
 pub fn write_video_mp4(
     packets: &[VideoPacket],
     width: u32,
@@ -136,7 +148,7 @@ pub fn write_mp4(
         .map(|&s| s as u64)
         .sum();
 
-    let io = |e: std::io::Error| format!("write {}: {e}", path.display());
+    let io = |e: std::io::Error| format!("{WRITE_FAILED}{}: {e}", path.display());
     let file = std::fs::File::create(path).map_err(io)?;
     let mut w = BufWriter::with_capacity(1 << 20, file);
     w.write_all(&ftyp).map_err(io)?;
@@ -637,6 +649,21 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("clippy-mp4-{name}-{}.mp4", std::process::id()))
+    }
+
+    #[test]
+    fn a_refused_write_is_told_apart_from_an_unsupported_stream() {
+        let packets = vec![pkt(0, true, au(&[SPS, PPS, IDR]))];
+        // A folder that isn't there: the write is what fails.
+        let nowhere = std::env::temp_dir()
+            .join(format!("clippy-mp4-missing-{}", std::process::id()))
+            .join("clip.mp4");
+        let err = write_mp4(&packets, 1920, 1080, &[], &nowhere).unwrap_err();
+        assert!(is_write_failure(&err), "{err}");
+        // No keyframe: nothing was written, the stream is the problem.
+        let no_key = vec![pkt(0, false, au(&[IDR]))];
+        let err = write_mp4(&no_key, 1920, 1080, &[], &temp("nokey")).unwrap_err();
+        assert!(!is_write_failure(&err), "{err}");
     }
 
     #[test]

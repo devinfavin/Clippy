@@ -659,14 +659,18 @@ pub(super) async fn finish_save(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let stamp = filename_stamp(ts_secs);
     let title_slug = safe_filename_slug(&snap.window_title);
-    let filename = if title_slug.is_empty() {
-        format!("Clippy_Replay_{stamp}.mp4")
-    } else {
-        format!("Clippy_Replay_{title_slug}_{stamp}.mp4")
-    };
-    let out = dir.join(filename);
+    // Held until the save ends, so a second save in the same second (the
+    // hotkey pressed twice) gets a name of its own instead of this one.
+    let claim = claim_clip_path(&dir, ts_secs, |secs| {
+        let stamp = filename_stamp(secs);
+        if title_slug.is_empty() {
+            format!("Clippy_Replay_{stamp}.mp4")
+        } else {
+            format!("Clippy_Replay_{title_slug}_{stamp}.mp4")
+        }
+    });
+    let out = claim.0.clone();
 
     // Surface dropped audio tracks in the diag log. write_and_mux silently
     // skips tracks that captured zero packets (e.g. an idle Sonar Mic / Aux
@@ -930,6 +934,51 @@ fn safe_filename_slug(input: &str) -> String {
     s
 }
 
+/// Clips being written right now. A name is taken from the moment a save
+/// picks it, not from when its file appears.
+static CLIPS_IN_FLIGHT: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// A clip path reserved for one save; released when dropped.
+struct ClaimedClipPath(std::path::PathBuf);
+
+impl Drop for ClaimedClipPath {
+    fn drop(&mut self) {
+        let mut taken = match CLIPS_IN_FLIGHT.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        taken.retain(|p| p != &self.0);
+    }
+}
+
+/// Pick the clip's path and reserve it. Clip names carry the second they
+/// were saved in, and two saves in one second used to get the same name:
+/// both wrote the same file. The name's shape has to stay as it is (the
+/// library and cleanup recognize Clippy's clips by it), so a taken name
+/// moves on to the next second instead of growing a suffix.
+fn claim_clip_path(
+    dir: &std::path::Path,
+    ts_secs: u64,
+    name: impl Fn(u64) -> String,
+) -> ClaimedClipPath {
+    let mut taken = match CLIPS_IN_FLIGHT.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let secs = first_free_second(ts_secs, |secs| {
+        let path = dir.join(name(secs));
+        path.exists() || taken.contains(&path)
+    });
+    let path = dir.join(name(secs));
+    taken.push(path.clone());
+    ClaimedClipPath(path)
+}
+
+/// `from`, or the first second after it that isn't `taken`.
+fn first_free_second(from: u64, taken: impl Fn(u64) -> bool) -> u64 {
+    (from..).find(|&secs| !taken(secs)).unwrap_or(from)
+}
+
 /// Filesystem-safe `YYYY-MM-DD_HH-MM-SS` stamp built from a Unix epoch.
 fn filename_stamp(secs: u64) -> String {
     let (y, mo, d) = crate::epoch_to_ymd_for_filename(secs);
@@ -937,4 +986,48 @@ fn filename_stamp(secs: u64) -> String {
     let mi = (secs / 60) % 60;
     let s = secs % 60;
     format!("{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip_name(secs: u64) -> String {
+        format!("Clippy_Replay_Game_{}.mp4", filename_stamp(secs))
+    }
+
+    #[test]
+    fn two_saves_in_one_second_get_different_names() {
+        let dir = std::env::temp_dir().join(format!("clippy-claim-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = claim_clip_path(&dir, 1_796_759_324, clip_name);
+        let second = claim_clip_path(&dir, 1_796_759_324, clip_name);
+        assert_ne!(first.0, second.0);
+        // Both keep the shape the library and cleanup recognize.
+        for claim in [&first, &second] {
+            let name = claim.0.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with("Clippy_Replay_Game_2026-12-08_"), "{name}");
+            assert_eq!(name.len(), clip_name(0).len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_is_free_again_once_its_save_has_ended_without_a_file() {
+        let dir = std::env::temp_dir().join(format!("clippy-claim-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = claim_clip_path(&dir, 1_000, clip_name).0.clone();
+        // The claim above was dropped at once: a failed save.
+        assert_eq!(claim_clip_path(&dir, 1_000, clip_name).0, first);
+        // A clip already on disk under that name is never written over.
+        std::fs::write(&first, b"clip").unwrap();
+        assert_ne!(claim_clip_path(&dir, 1_000, clip_name).0, first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_free_second_skips_taken_ones() {
+        assert_eq!(first_free_second(10, |_| false), 10);
+        assert_eq!(first_free_second(10, |s| s < 13), 13);
+    }
 }

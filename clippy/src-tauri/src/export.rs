@@ -429,14 +429,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// the destination, renamed onto it only when the run succeeds. A failed or
 /// cancelled export leaves nothing behind, and a file already at the
 /// destination survives until there is something to replace it with.
-struct PartialOutput {
+pub(crate) struct PartialOutput {
     dest: PathBuf,
     partial: PathBuf,
     committed: bool,
 }
 
 impl PartialOutput {
-    fn new(dest: &str) -> PartialOutput {
+    pub(crate) fn new(dest: &str) -> PartialOutput {
         let dest = PathBuf::from(dest);
         // The extension stays last: it's how ffmpeg picks the container.
         let name = match (dest.file_stem(), dest.extension()) {
@@ -457,11 +457,11 @@ impl PartialOutput {
         }
     }
 
-    fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
         self.partial.to_string_lossy().into_owned()
     }
 
-    fn commit(mut self) -> Result<(), String> {
+    pub(crate) fn commit(mut self) -> Result<(), String> {
         std::fs::rename(&self.partial, &self.dest)
             .map_err(|e| format!("Couldn't write {}: {e}", self.dest.display()))?;
         self.committed = true;

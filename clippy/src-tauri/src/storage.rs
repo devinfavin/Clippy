@@ -75,6 +75,15 @@ fn saved_replays_stats(dir: &Path) -> (u64, u64) {
 
 pub(crate) fn is_video_file(name: &str) -> bool {
     let lower = name.to_lowercase();
+    // A save or export still being written (`clip.partial.mp4`, see
+    // `export::PartialOutput`): not a clip yet, and not one to list, count
+    // or clean up.
+    if lower
+        .rsplit_once('.')
+        .is_some_and(|(stem, _)| stem.ends_with(".partial"))
+    {
+        return false;
+    }
     lower.ends_with(".mp4")
         || lower.ends_with(".mkv")
         || lower.ends_with(".mov")
@@ -658,6 +667,20 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_still_being_written_is_not_a_clip() {
+        assert!(is_video_file("Clippy_Replay_Game_2026-12-07_05-14-08.mp4"));
+        assert!(is_video_file("RAID.MKV"));
+        assert!(!is_video_file(
+            "Clippy_Replay_Game_2026-12-07_05-14-08.partial.mp4"
+        ));
+        assert!(!is_video_file("export.PARTIAL.mp4"));
+        // Only the marker before the extension counts.
+        assert!(is_video_file("partial.mp4"));
+        assert!(is_video_file("my.partial.clip.mp4"));
+        assert!(!is_video_file("notes.txt"));
+    }
 
     fn file(size: u64, age_days: u64, opened: bool, starred: bool) -> PruneCandidate {
         PruneCandidate {
