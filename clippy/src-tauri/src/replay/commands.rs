@@ -264,6 +264,14 @@ pub fn replay_add_current_game(
         persist_manual(&app, &state)?;
         let exe_str = exe.to_string_lossy().into_owned();
         track_recent_add(&app, &exe_str);
+        // The game is in front right now, which is the whole point of this
+        // command, so capture starts right now. Without this nothing
+        // happened until focus left the game and came back.
+        if let Ok(guard) = state.coord.lock() {
+            if let Some(coord) = guard.as_ref() {
+                coord.refocus(super::focus::event_for(h.0 as isize));
+            }
+        }
         Ok(exe_str)
     }
     #[cfg(not(windows))]

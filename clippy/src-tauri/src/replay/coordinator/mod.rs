@@ -257,6 +257,14 @@ impl Coordinator {
             .unwrap_or_default()
     }
 
+    /// Tell the coordinator a window is in front, as if focus had just moved
+    /// to it. Focus changes arrive by themselves; this is for a window that
+    /// only now counts as a game (it was just added to the list while in
+    /// front) and would otherwise wait for the user to tab away and back.
+    pub fn refocus(&self, event: FocusEvent) {
+        let _ = offer(&self.cmd_tx, CoordEvent::Focus(event));
+    }
+
     pub fn status(&self) -> ReplayStatus {
         match self.status.lock() {
             Ok(g) => g.clone(),

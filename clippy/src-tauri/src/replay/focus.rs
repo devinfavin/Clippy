@@ -186,6 +186,16 @@ mod windows_impl {
         }
     }
 
+    /// The focus event for `hwnd` as the hook would have reported it. For
+    /// telling the coordinator about a window that is already in front:
+    /// the hook only fires when the foreground changes.
+    pub fn event_for(hwnd: isize) -> FocusEvent {
+        FocusEvent {
+            hwnd,
+            title: window_title(HWND(hwnd as *mut _)),
+        }
+    }
+
     fn window_title(hwnd: HWND) -> String {
         unsafe {
             let len = GetWindowTextLengthW(hwnd);
