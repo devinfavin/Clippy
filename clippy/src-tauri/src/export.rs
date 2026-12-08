@@ -680,8 +680,48 @@ pub async fn export_concat_sized(
     Err(last_err)
 }
 
+/// What every segment of a stitched export must do because some segment has
+/// to. Stage 2 joins the segments with `-c copy`, into one video track and
+/// one track per audio stream — so they all have to come out of the same
+/// encoder with the same settings. A stream-copied segment next to an
+/// encoded one (H.264 High from OBS, then Main from the GPU encoder; mono
+/// source audio, then the stereo an encode folds to) makes a file whose
+/// track header describes only its first segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Uniform {
+    /// Some region has a crop or speed change: re-encode every region's video.
+    video_reencode: bool,
+    /// Some region's audio is mixed, sped up or folded: encode every region's.
+    audio_encode: bool,
+}
+
+impl Uniform {
+    fn for_regions(
+        regions: &[RegionExport],
+        track_mix: &[TrackGain],
+        total_audio_tracks: usize,
+        preserve_multi_track: bool,
+    ) -> Uniform {
+        Uniform {
+            video_reencode: regions
+                .iter()
+                .any(|r| forces_video_reencode(r.crop, r.speed)),
+            audio_encode: regions.iter().any(|r| {
+                build_audio_filter_complex(
+                    r.mix.as_deref().unwrap_or(track_mix),
+                    total_audio_tracks,
+                    &build_audio_post_mix_filters(r.speed),
+                    preserve_multi_track,
+                )
+                .needs_encode
+            }),
+        }
+    }
+}
+
 /// Cut a single region (with its own crop + speed + the export-wide track mix)
-/// into `out_path`. Three paths from fastest to slowest:
+/// into `out_path`. `uniform` is what the export's other regions force on
+/// this one. Three paths from fastest to slowest:
 ///   * pure stream-copy (no filters at all; preserves whatever audio streams
 ///     the source had — fixed in this rewrite to use `-map` for every mux
 ///     output stream instead of the legacy hardcoded `0:a:0?` which silently
@@ -696,6 +736,7 @@ async fn cut_segment(
     track_mix: &[TrackGain],
     total_audio_tracks: usize,
     preserve_multi_track: bool,
+    uniform: Uniform,
 ) -> Result<(), String> {
     let post_filters = build_audio_post_mix_filters(region.speed);
     // Per-region mix override wins; fall back to the export-wide mix.
@@ -706,7 +747,13 @@ async fn cut_segment(
         &post_filters,
         preserve_multi_track,
     );
-    let needs_video_reencode = forces_video_reencode(region.crop, region.speed);
+    let mux = if uniform.audio_encode {
+        mux.encoded()
+    } else {
+        mux
+    };
+    let needs_video_reencode =
+        uniform.video_reencode || forces_video_reencode(region.crop, region.speed);
     let needs_audio_reencode = mux.needs_encode;
 
     if needs_video_reencode {
@@ -925,10 +972,14 @@ pub async fn export_concat(
         );
         return Err("total duration is too short to export".into());
     }
-    // Stage 1 dominates wall-clock when any region needs re-encode (crop/speed).
-    let any_reencode = regions
-        .iter()
-        .any(|r| forces_video_reencode(r.crop, r.speed));
+    // One region that must encode makes them all encode — see `Uniform`.
+    let uniform = Uniform::for_regions(&regions, &mix, total_tracks, preserve_multi_track);
+    // Stage 1 dominates wall-clock when the regions are encoded.
+    let stage1_share = if uniform.video_reencode || uniform.audio_encode {
+        0.85
+    } else {
+        0.4
+    };
 
     let temp_dir = std::env::temp_dir().join("clippy");
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
@@ -963,6 +1014,7 @@ pub async fn export_concat(
             &mix,
             total_tracks,
             preserve_multi_track,
+            uniform,
         )
         .await
         {
@@ -971,12 +1023,6 @@ pub async fn export_concat(
         }
         temp_segments.push(seg_path);
         produced_secs += region.effective_duration();
-        // With re-encodes (video filter or audio mix), stage 1 dominates.
-        let stage1_share = if any_reencode || mix_active {
-            0.85
-        } else {
-            0.4
-        };
         let progress = (produced_secs / total_duration * stage1_share).clamp(0.0, stage1_share);
         let _ = app.emit(
             "export:progress",
@@ -987,8 +1033,9 @@ pub async fn export_concat(
         );
     }
 
-    // Stage 2: concat the intermediates with stream copy. They're all from the
-    // same source, so codec/timescale match — the demuxer just glues them.
+    // Stage 2: concat the intermediates with stream copy. `uniform` made
+    // them all copies of the source or all encoded alike, so the demuxer
+    // just glues them.
     let list_file = temp_dir.join(format!("concat-{}.txt", stamp));
     let mut content = String::new();
     for seg in &temp_segments {
@@ -1036,11 +1083,6 @@ pub async fn export_concat(
         "-1".into(),
         output_path.clone(),
     ]);
-    let stage1_share = if any_reencode || mix_active {
-        0.85
-    } else {
-        0.4
-    };
     let app_emit = app.clone();
     let res = crate::ffmpeg::run_ffmpeg(
         &app,
@@ -1570,7 +1612,14 @@ pub async fn export_concat_gif(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    // Stage 1: cut each region (per-region filters baked in).
+    // Stage 1: cut each region (per-region filters baked in). No audio, so
+    // only the video has to match across segments.
+    let uniform = Uniform {
+        video_reencode: regions
+            .iter()
+            .any(|r| forces_video_reencode(r.crop, r.speed)),
+        audio_encode: false,
+    };
     let start = std::time::Instant::now();
     let mut temp_segments: Vec<PathBuf> = Vec::with_capacity(regions.len());
     let mut produced_secs: f64 = 0.0;
@@ -1578,7 +1627,17 @@ pub async fn export_concat_gif(
         let seg_path = temp_dir.join(format!("seg-gif-{}-{}.mp4", stamp, idx));
         let seg_str = seg_path.to_string_lossy().to_string();
         // A GIF has no audio: zero tracks keeps it out of the segments too.
-        if let Err(e) = cut_segment(&app, &src_path, region.clone(), &seg_str, &[], 0, false).await
+        if let Err(e) = cut_segment(
+            &app,
+            &src_path,
+            region.clone(),
+            &seg_str,
+            &[],
+            0,
+            false,
+            uniform,
+        )
+        .await
         {
             for s in &temp_segments {
                 let _ = std::fs::remove_file(s);
@@ -2067,6 +2126,61 @@ mod tests {
         assert_eq!(
             build_audio_filter_complex(&[], 2, "atempo=2.0000", true).stream_count(2),
             2
+        );
+    }
+
+    // ----- stitched exports: segments must match -----
+
+    fn region(speed: Option<f64>, mix: Option<Vec<TrackGain>>) -> RegionExport {
+        RegionExport {
+            in_secs: 0.0,
+            out_secs: 5.0,
+            crop: None,
+            speed,
+            mix,
+        }
+    }
+
+    #[test]
+    fn stitch_all_plain_regions_stream_copy() {
+        let regions = [region(None, None), region(Some(1.0), None)];
+        assert_eq!(
+            Uniform::for_regions(&regions, &[], 1, false),
+            Uniform::default()
+        );
+        assert_eq!(
+            Uniform::for_regions(&regions, &[], 3, true),
+            Uniform::default()
+        );
+    }
+
+    #[test]
+    fn stitch_one_sped_up_region_makes_every_region_encode() {
+        let regions = [region(None, None), region(Some(2.0), None)];
+        let u = Uniform::for_regions(&regions, &[], 1, false);
+        assert!(u.video_reencode && u.audio_encode);
+    }
+
+    #[test]
+    fn stitch_one_mixed_region_makes_every_region_encode_audio() {
+        // Region 2 turns the only track down: its audio is encoded (stereo,
+        // 48 kHz). Region 1 must not stream-copy the source's beside it.
+        let regions = [region(None, None), region(None, Some(vec![gain(0, 0.5)]))];
+        let u = Uniform::for_regions(&regions, &[], 1, false);
+        assert!(!u.video_reencode);
+        assert!(u.audio_encode);
+    }
+
+    #[test]
+    fn stitch_multi_track_downmix_always_encodes_audio() {
+        let regions = [region(None, None), region(None, None)];
+        let u = Uniform::for_regions(&regions, &[], 3, false);
+        assert_eq!(
+            u,
+            Uniform {
+                video_reencode: false,
+                audio_encode: true
+            }
         );
     }
 
