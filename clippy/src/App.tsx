@@ -460,12 +460,33 @@ function Editor() {
   // If Clippy was launched with a file argument (Windows "Open with" → Clippy,
   // or a video dropped on Clippy.exe), auto-load it on first mount. The backend
   // takes-and-clears its stored value so a hot-reload during dev won't re-open.
+  //
+  // Then apply the user's storage cap + unkept-cleanup policy (off unless
+  // they turned it on in the Storage tab, which persisted it to
+  // localStorage). It runs with dry_run: false and no prompt because the
+  // policy was confirmed when it was set — startup is just maintenance. It
+  // waits for the launch clip to be marked opened first: cleanup never takes
+  // an opened clip, so it can't remove the one being loaded.
   useEffect(() => {
-    invoke<string | null>("get_initial_path")
-      .then((p) => {
-        if (p) loadFile(p);
-      })
-      .catch((err) => logErr("get_initial_path", err));
+    void (async () => {
+      try {
+        const p = await invoke<string | null>("get_initial_path");
+        if (p) {
+          await invoke("storage_mark_opened", { path: p }).catch(() => {});
+          loadFile(p);
+        }
+      } catch (err) {
+        logErr("get_initial_path", err);
+      }
+      const capGb = Number(localStorage.getItem("clippy.storage.cap_gb") || 0);
+      const days = Number(localStorage.getItem("clippy.storage.unkept_days") || 0);
+      if (!(capGb > 0) && !(days > 0)) return;
+      const capBytes = capGb > 0 ? Math.round(capGb * 1_073_741_824) : null;
+      const unkeptMaxDays = days > 0 ? days : null;
+      invoke("storage_prune", { capBytes, unkeptMaxDays, dryRun: false }).catch((err) =>
+        logErr("storage_prune", err)
+      );
+    })();
     // loadFile is stable (useCallback with empty deps), but we intentionally
     // run this only once at mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -487,19 +508,6 @@ function Editor() {
   useReplaySavedToast(openSavedReplay, setReplaySavedToast, setReplayError);
   useProxyProgress(setPhase);
   useExportProgress(setPhase);
-
-  // Apply the user's storage cap + unkept-cleanup policy at startup. Reads
-  // the settings the Storage tab persisted to localStorage; fires once with
-  // dry_run: false (no confirmation prompt) because cap changes are
-  // confirmed at the point they're made — startup is just maintenance.
-  useEffect(() => {
-    const capGb = Number(localStorage.getItem("clippy.storage.cap_gb") || 0);
-    const days = Number(localStorage.getItem("clippy.storage.unkept_days") || 0);
-    if (capGb <= 0 && days <= 0) return;
-    const capBytes = capGb > 0 ? Math.round(capGb * 1_073_741_824) : null;
-    const unkeptMaxDays = days > 0 ? days : null;
-    invoke("storage_prune", { capBytes, unkeptMaxDays, dryRun: false }).catch(() => {});
-  }, []);
 
   // Forward-declared above the Esc gate so the effect's deps stay honest;
   // the actual cropEditingRegionId state hook lives further down. Kept here
