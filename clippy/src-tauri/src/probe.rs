@@ -392,8 +392,8 @@ impl Peaks {
     fn frame(&mut self, frame: &[u8]) {
         // Audio running past the container's duration lands in the last bin.
         let bin = ((self.frames_seen as f64 * self.scale) as usize).min(WAVEFORM_BINS - 1);
-        for (ch, sample) in frame.chunks_exact(2).enumerate() {
-            let amp = i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() as f32 / 32768.0;
+        for (ch, &sample) in frame.as_chunks::<2>().0.iter().enumerate() {
+            let amp = i16::from_le_bytes(sample).unsigned_abs() as f32 / 32768.0;
             let slot = &mut self.bins[ch][bin];
             if amp > *slot {
                 *slot = amp;
@@ -507,8 +507,10 @@ fn read_waveform_cache(path: &std::path::Path) -> Option<Vec<f32>> {
     let bytes = std::fs::read(path).ok()?;
     (bytes.len() == WAVEFORM_BINS * 4).then(|| {
         bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
             .collect()
     })
 }
