@@ -277,8 +277,11 @@ function Editor() {
   // Pending seek target: while a seek is in flight, store the latest target
   // and apply it on 'seeked' so we don't pile up seek requests.
   const pendingSeekRef = useRef<number | null>(null);
-  // Whether to keep the video muted during a scrub drag.
-  const wasMutedRef = useRef<boolean>(false);
+  // The video's volume before a scrub drag silenced it. Volume, not `muted`:
+  // the audio hook owns `muted` (it flips it when the extracted tracks take
+  // over from the video's own audio), and restoring a value saved before
+  // that hand-over un-muted the video on top of the tracks.
+  const scrubVolumeRef = useRef<number>(1);
   // Whether playback was active when a scrub drag started, so we can resume on release.
   const wasPlayingRef = useRef<boolean>(false);
 
@@ -1574,9 +1577,10 @@ function Editor() {
     }
     const v = videoRef.current;
     if (v) {
-      wasMutedRef.current = v.muted;
+      // (A second pointerdown before the first's release must not save 0.)
+      if (v.volume > 0) scrubVolumeRef.current = v.volume;
       wasPlayingRef.current = !v.paused;
-      v.muted = true;
+      v.volume = 0;
       if (!v.paused) v.pause();
     }
     const t = timeFromPointer(e.clientX);
@@ -1655,7 +1659,7 @@ function Editor() {
     }
     scrubXRef.current = null;
     const v = videoRef.current;
-    if (v) v.muted = wasMutedRef.current;
+    if (v) v.volume = scrubVolumeRef.current;
     // Apply final position, then restore play state if it was playing before scrub.
     const t = timeFromPointer(e.clientX);
     seek(t);
