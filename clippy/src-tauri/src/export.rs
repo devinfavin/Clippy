@@ -2277,17 +2277,8 @@ mod tests {
             out.partial,
             Path::new(r"C:\Clips\Exports\my.clip.partial.mp4")
         );
-        let out = PartialOutput::new(
-            r"C:\Clips
-oext",
-        );
-        assert_eq!(
-            out.partial,
-            Path::new(
-                r"C:\Clips
-oext.partial"
-            )
-        );
+        let out = PartialOutput::new(r"C:\Clips\noext");
+        assert_eq!(out.partial, Path::new(r"C:\Clips\noext.partial"));
     }
 
     #[test]
